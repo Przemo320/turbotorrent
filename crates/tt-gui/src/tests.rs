@@ -9,7 +9,7 @@ use crate::theme::{format_bytes, format_eta, format_speed, Lang};
 
 #[test]
 fn formatters_and_version() {
-    assert_eq!(crate::theme::APP_VERSION, "1.0.0");
+    assert!(!crate::theme::APP_VERSION.is_empty());
     assert_eq!(format_bytes(0), "0 B");
     assert_eq!(format_bytes(1536), "1.50 KB");
     assert_eq!(format_speed(2 * 1024 * 1024), "2.00 MB/s");

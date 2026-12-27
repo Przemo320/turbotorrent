@@ -222,7 +222,7 @@ impl TurboApp {
             search_text: String::new(),
             selected_ids: HashSet::new(),
             eco_mode: false,
-            show_chart: true,
+            show_chart: false,
 
             engine_ready: false,
             startup_error: None,

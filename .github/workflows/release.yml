@@ -30,6 +30,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}".TrimStart("v", "V")
+          } else {
+            $toml = Get-Content "Cargo.toml" -Raw
+            $ver = [regex]::Match($toml, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          }
+          $env:TT_APP_VERSION = $ver
+          Write-Host "Building TurboTorrent v$ver (TT_APP_VERSION=$ver)"
           cargo test --workspace
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
           cargo build --release --workspace

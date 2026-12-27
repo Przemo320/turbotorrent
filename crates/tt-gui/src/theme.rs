@@ -1,7 +1,7 @@
 use eframe::egui::*;
 use tt_engine::TorrentState;
 
-pub const APP_VERSION: &str = "1.0.0";
+pub const APP_VERSION: &str = env!("TT_APP_VERSION");
 
 // Czysta czerń #000000 + paleta akcentów TurboTorrent (spójna z instalatorem i Kadr).
 pub const BG: Color32 = col(0x000000);
