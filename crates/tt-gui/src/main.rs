@@ -67,6 +67,7 @@ fn parse_args() -> (Option<PathBuf>, bool, Vec<String>) {
 }
 
 fn main() -> eframe::Result {
+    win_chrome::cleanup_old_exe();
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::registry()

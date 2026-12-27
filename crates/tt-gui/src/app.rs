@@ -11,7 +11,7 @@ use tt_engine::{
 };
 use tt_proto::TorrentFormat;
 
-use crate::backend::{Cmd, EngineBridge, Evt};
+use crate::backend::{Cmd, EngineBridge, Evt, UpdateInstallStage};
 use crate::theme::*;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -145,6 +145,8 @@ pub struct TurboApp {
     pub cfg_sched_ul: String,
     pub cfg_autostart: bool,
     pub latest_update: Option<UpdateCheckResponse>,
+    pub update_install: Option<UpdateInstallStage>,
+    pub relaunch_exe: Option<PathBuf>,
     pub categories: Vec<CategoryConfig>,
     pub new_cat_name: String,
     pub new_cat_color: String,
@@ -263,6 +265,8 @@ impl TurboApp {
             cfg_sched_ul: "0".into(),
             cfg_autostart: false,
             latest_update: None,
+            update_install: None,
+            relaunch_exe: None,
             categories: Vec::new(),
             new_cat_name: String::new(),
             new_cat_color: "#2F6BFF".into(),
@@ -608,8 +612,20 @@ impl TurboApp {
                         self.popup = Some(Popup::UpdateResult(u));
                     }
                 }
+                Evt::UpdateInstallProgress(stage) => {
+                    if let UpdateInstallStage::ReadyToRestart(exe) = stage {
+                        self.relaunch_exe = Some(exe);
+                        self.closing = true;
+                        self.send(Cmd::Shutdown);
+                    } else {
+                        self.update_install = Some(stage);
+                    }
+                }
                 Evt::Toast(msg, err) => self.notify(msg, err),
                 Evt::ShutdownDone => {
+                    if let Some(exe) = self.relaunch_exe.take() {
+                        let _ = crate::win_chrome::spawn_exe(&exe);
+                    }
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -715,7 +731,11 @@ impl TurboApp {
             }
         }
 
-        if ctx.input(|i| i.key_pressed(Key::Escape)) && self.popup.is_some() {
+        if ctx.input(|i| i.key_pressed(Key::Escape))
+            && self.popup.is_some()
+            && !self.update_install.as_ref().is_some_and(|s| s.is_busy())
+        {
+            self.update_install = None;
             self.popup = None;
         }
 

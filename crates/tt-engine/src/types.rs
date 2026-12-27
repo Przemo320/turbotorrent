@@ -492,6 +492,14 @@ pub struct UpdateCheckResponse {
     pub download_url: String,
     pub release_notes: String,
     pub checked_url: String,
+    #[serde(default)]
+    pub asset_name: Option<String>,
+    #[serde(default)]
+    pub asset_url: Option<String>,
+    #[serde(default)]
+    pub asset_size: u64,
+    #[serde(default)]
+    pub sha256_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

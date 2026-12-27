@@ -1666,6 +1666,7 @@ impl TorrentEngine {
             .take(1200)
             .collect::<String>();
 
+        let (asset_name, asset_url, asset_size, sha256_url) = pick_release_assets(&json_val);
         let update_available = is_newer_version(&current_version, &latest_version);
 
         Ok(UpdateCheckResponse {
@@ -1675,7 +1676,136 @@ impl TorrentEngine {
             download_url,
             release_notes,
             checked_url: url,
+            asset_name,
+            asset_url,
+            asset_size,
+            sha256_url,
         })
+    }
+
+    pub async fn download_update_asset<F>(
+        &self,
+        info: &UpdateCheckResponse,
+        on_progress: F,
+    ) -> Result<PathBuf, EngineError>
+    where
+        F: Fn(u64, u64) + Send + Sync + 'static,
+    {
+        use tokio::io::AsyncWriteExt;
+
+        let url = info.asset_url.as_deref().ok_or_else(|| {
+            EngineError::InvalidRequest(
+                "To wydanie nie zawiera paczki TurboTorrent-Portable-*.exe.".into(),
+            )
+        })?;
+        let name = info.asset_name.as_deref().ok_or_else(|| {
+            EngineError::InvalidRequest("Brak nazwy pliku aktualizacji.".into())
+        })?;
+        if !is_allowed_update_download_url(url) {
+            return Err(EngineError::InvalidRequest(
+                "Niedozwolony adres pobierania aktualizacji.".into(),
+            ));
+        }
+
+        let cfg = self.inner.config.read().await.clone();
+        let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
+        let client = build_http_client(url, bound_ip, ks, Duration::from_secs(300))?;
+
+        let ver_clean = sanitize_update_version(&info.latest_version);
+        let tmp_dir = std::env::temp_dir().join(format!("turbotorrent-update-{ver_clean}"));
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        tokio::fs::create_dir_all(&tmp_dir).await?;
+        let dest = tmp_dir.join(name);
+
+        let mut resp = client
+            .get(url)
+            .header("User-Agent", format!("TurboTorrent/{}", info.current_version))
+            .send()
+            .await
+            .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
+
+        let total = resp.content_length().unwrap_or(info.asset_size);
+        on_progress(0, total);
+
+        let mut file = tokio::fs::File::create(&dest).await?;
+        let mut downloaded = 0u64;
+        let mut last_reported = 0u64;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
+        {
+            file.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+            if downloaded - last_reported >= 64 * 1024 || (total > 0 && downloaded >= total) {
+                on_progress(downloaded, total);
+                last_reported = downloaded;
+            }
+        }
+        file.flush().await?;
+        drop(file);
+
+        if downloaded == 0 {
+            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            return Err(EngineError::InvalidRequest(
+                "Pobrany plik aktualizacji jest pusty.".into(),
+            ));
+        }
+        if info.asset_size > 0 && downloaded != info.asset_size {
+            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            return Err(EngineError::InvalidRequest(format!(
+                "Rozmiar pobranego pliku nie zgadza się ({downloaded} B zamiast {} B).",
+                info.asset_size
+            )));
+        }
+        on_progress(downloaded, downloaded.max(total));
+        Ok(dest)
+    }
+
+    pub async fn verify_update_sha256(
+        &self,
+        info: &UpdateCheckResponse,
+        portable_exe: &std::path::Path,
+    ) -> Result<(), EngineError> {
+        verify_pe_magic(portable_exe).map_err(EngineError::InvalidRequest)?;
+
+        let (Some(sha_url), Some(name)) = (info.sha256_url.as_deref(), info.asset_name.as_deref())
+        else {
+            return Ok(());
+        };
+        if !is_allowed_update_download_url(sha_url) {
+            return Ok(());
+        }
+
+        let cfg = self.inner.config.read().await.clone();
+        let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
+        let client = build_http_client(sha_url, bound_ip, ks, Duration::from_secs(15))?;
+        let text = match client
+            .get(sha_url)
+            .header("User-Agent", format!("TurboTorrent/{}", info.current_version))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
+            _ => return Ok(()),
+        };
+
+        if let Some(expected) = parse_sha256_sum(&text, name) {
+            let path = portable_exe.to_path_buf();
+            let actual = tokio::task::spawn_blocking(move || compute_file_sha256(&path))
+                .await
+                .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
+                .map_err(EngineError::InvalidRequest)?;
+            if actual != expected {
+                return Err(EngineError::InvalidRequest(
+                    "Suma kontrolna SHA-256 pobranego pliku nie zgadza się — przerwano aktualizację."
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_search_providers(&self) -> Vec<SearchProvider> {
@@ -3143,6 +3273,185 @@ BadPeerRange:10.20.0.1-10.20.0.50
             elapsed >= Duration::from_millis(120),
             "expected monotonic pacing >= 120ms, got {:?}",
             elapsed
+        );
+    }
+}
+
+pub fn is_allowed_update_download_url(url: &str) -> bool {
+    url.starts_with("https://github.com/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+}
+
+fn pick_release_assets(
+    val: &serde_json::Value,
+) -> (Option<String>, Option<String>, u64, Option<String>) {
+    let mut asset_name = None;
+    let mut asset_url = None;
+    let mut asset_size = 0u64;
+    let mut sha256_url = None;
+
+    if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
+        for a in assets {
+            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let url = a
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if name.is_empty() || !is_allowed_update_download_url(url) {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("turbotorrent-portable-") && lower.ends_with(".exe") {
+                asset_name = Some(name.to_string());
+                asset_url = Some(url.to_string());
+                asset_size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            } else if lower == "sha256sums.txt" {
+                sha256_url = Some(url.to_string());
+            }
+        }
+    }
+    (asset_name, asset_url, asset_size, sha256_url)
+}
+
+fn sanitize_update_version(v: &str) -> String {
+    let s: String = v
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+    if s.is_empty() {
+        "latest".to_string()
+    } else {
+        s
+    }
+}
+
+pub fn verify_pe_magic(path: &std::path::Path) -> Result<(), String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("Nie udało się odczytać pliku EXE ({e})."))?;
+    let mut buf = [0u8; 2];
+    f.read_exact(&mut buf)
+        .map_err(|_| "Pobrany plik nie jest prawidłowym programem Windows (EXE).".to_string())?;
+    if &buf != b"MZ" {
+        return Err("Pobrany plik nie jest prawidłowym programem Windows (EXE).".into());
+    }
+    Ok(())
+}
+
+pub fn parse_sha256_sum(sums_text: &str, file_name: &str) -> Option<String> {
+    let target = file_name.trim().to_ascii_lowercase();
+    for line in sums_text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let mut parts = t.splitn(2, char::is_whitespace);
+        let hash = parts.next()?.trim();
+        let rest = parts.next()?.trim().trim_start_matches('*').trim();
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && rest.to_ascii_lowercase() == target
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn parse_certutil_sha256(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.len() == 64 && compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(compact.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn compute_file_sha256(path: &std::path::Path) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("certutil.exe")
+            .arg("-hashfile")
+            .arg(path)
+            .arg("SHA256")
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("Nie udało się uruchomić weryfikacji SHA-256 ({e})."))?;
+        if !out.status.success() {
+            return Err("Weryfikacja SHA-256 zakończyła się błędem.".into());
+        }
+        parse_certutil_sha256(&String::from_utf8_lossy(&out.stdout))
+            .ok_or_else(|| "Nie udało się odczytać sumy SHA-256 pobranego pliku.".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let out = std::process::Command::new("sha256sum")
+            .arg(path)
+            .output()
+            .map_err(|e| format!("Nie udało się uruchomić sha256sum ({e})."))?;
+        if !out.status.success() {
+            return Err("Weryfikacja SHA-256 zakończyła się błędem.".into());
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|h| h.to_ascii_lowercase())
+            .ok_or_else(|| "Nie udało się odczytać sumy SHA-256 pobranego pliku.".into())
+    }
+}
+
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+
+    #[test]
+    fn test_pick_release_assets_and_sha_parsing() {
+        let json = serde_json::json!({
+            "assets": [
+                {
+                    "name": "TurboTorrent-Setup-1.0.1.exe",
+                    "size": 100,
+                    "browser_download_url": "https://github.com/Przemo320/turbotorrent/releases/download/v1.0.1/TurboTorrent-Setup-1.0.1.exe"
+                },
+                {
+                    "name": "TurboTorrent-Portable-1.0.1.exe",
+                    "size": 9500,
+                    "browser_download_url": "https://github.com/Przemo320/turbotorrent/releases/download/v1.0.1/TurboTorrent-Portable-1.0.1.exe"
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "size": 195,
+                    "browser_download_url": "https://github.com/Przemo320/turbotorrent/releases/download/v1.0.1/SHA256SUMS.txt"
+                },
+                {
+                    "name": "TurboTorrent-Portable-9.9.9.exe",
+                    "size": 123,
+                    "browser_download_url": "https://evil.example/fake.exe"
+                }
+            ]
+        });
+        let (name, url, size, sha) = pick_release_assets(&json);
+        assert_eq!(name.as_deref(), Some("TurboTorrent-Portable-1.0.1.exe"));
+        assert!(url.is_some());
+        assert_eq!(size, 9500);
+        assert!(sha.is_some());
+
+        let sums = "4EEC20DC15AB3AAD985A5E19A836845E03EA9131052D4042E6F114259BE6BF91  TurboTorrent-Portable-1.0.1.exe\n";
+        assert_eq!(
+            parse_sha256_sum(sums, "TurboTorrent-Portable-1.0.1.exe").as_deref(),
+            Some("4eec20dc15ab3aad985a5e19a836845e03ea9131052d4042e6f114259be6bf91")
+        );
+
+        let certutil_out = "SHA256 hash of file:\r\n4eec 20dc 15ab 3aad 985a 5e19 a836 845e 03ea 9131 052d 4042 e6f1 1425 9be6 bf91\r\nCertUtil: ok\r\n";
+        assert_eq!(
+            parse_certutil_sha256(certutil_out).as_deref(),
+            Some("4eec20dc15ab3aad985a5e19a836845e03ea9131052d4042e6f114259be6bf91")
         );
     }
 }

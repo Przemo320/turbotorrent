@@ -46,7 +46,27 @@ pub enum Cmd {
     PortCheck,
     ListInterfaces,
     CheckUpdate(String, bool),
+    InstallUpdate(UpdateCheckResponse),
     Shutdown,
+}
+
+#[derive(Clone, Debug)]
+pub enum UpdateInstallStage {
+    Downloading { done: u64, total: u64 },
+    Verifying,
+    Extracting,
+    Installing,
+    ReadyToRestart(PathBuf),
+    Failed(String),
+}
+
+impl UpdateInstallStage {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Downloading { .. } | Self::Verifying | Self::Extracting | Self::Installing
+        )
+    }
 }
 
 pub struct ReadyPayload {
@@ -76,6 +96,7 @@ pub enum Evt {
     PortChecked(PortCheckResponse),
     Interfaces(Vec<NetworkInterfaceInfo>),
     UpdateChecked(UpdateCheckResponse, bool),
+    UpdateInstallProgress(UpdateInstallStage),
     Toast(String, bool),
     ShutdownDone,
 }
@@ -437,6 +458,102 @@ impl EngineBridge {
                                                 }
                                             }
                                             rp();
+                                        });
+                                    }
+                                    Cmd::InstallUpdate(info) => {
+                                        let eng = engine.clone();
+                                        let tx = evt_tx.clone();
+                                        let rp = std::sync::Arc::clone(&repaint);
+                                        tokio::spawn(async move {
+                                            let emit = |s: UpdateInstallStage| {
+                                                let _ = tx.send(Evt::UpdateInstallProgress(s));
+                                                rp();
+                                            };
+                                            emit(UpdateInstallStage::Downloading {
+                                                done: 0,
+                                                total: info.asset_size,
+                                            });
+                                            let tx_dl = tx.clone();
+                                            let rp_dl = std::sync::Arc::clone(&rp);
+                                            let portable = match eng
+                                                .download_update_asset(&info, move |done, total| {
+                                                    let _ = tx_dl.send(Evt::UpdateInstallProgress(
+                                                        UpdateInstallStage::Downloading { done, total },
+                                                    ));
+                                                    rp_dl();
+                                                })
+                                                .await
+                                            {
+                                                Ok(p) => p,
+                                                Err(e) => {
+                                                    emit(UpdateInstallStage::Failed(e.to_string()));
+                                                    return;
+                                                }
+                                            };
+                                            let tmp_root = portable.parent().map(|p| p.to_path_buf());
+                                            emit(UpdateInstallStage::Verifying);
+                                            if let Err(e) = eng.verify_update_sha256(&info, &portable).await {
+                                                if let Some(d) = tmp_root {
+                                                    let _ = tokio::fs::remove_dir_all(d).await;
+                                                }
+                                                emit(UpdateInstallStage::Failed(e.to_string()));
+                                                return;
+                                            }
+                                            emit(UpdateInstallStage::Extracting);
+                                            let extract_dir = tmp_root
+                                                .as_deref()
+                                                .unwrap_or_else(|| std::path::Path::new("."))
+                                                .join("extracted");
+                                            let portable_clone = portable.clone();
+                                            let staged = match tokio::task::spawn_blocking(move || {
+                                                crate::win_chrome::extract_portable_update(
+                                                    &portable_clone,
+                                                    &extract_dir,
+                                                )
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(p)) => p,
+                                                Ok(Err(e)) => {
+                                                    if let Some(d) = tmp_root {
+                                                        let _ = tokio::fs::remove_dir_all(d).await;
+                                                    }
+                                                    emit(UpdateInstallStage::Failed(e));
+                                                    return;
+                                                }
+                                                Err(e) => {
+                                                    if let Some(d) = tmp_root {
+                                                        let _ = tokio::fs::remove_dir_all(d).await;
+                                                    }
+                                                    emit(UpdateInstallStage::Failed(e.to_string()));
+                                                    return;
+                                                }
+                                            };
+                                            emit(UpdateInstallStage::Installing);
+                                            let ver = info.latest_version.clone();
+                                            let res = tokio::task::spawn_blocking(move || {
+                                                let current = std::env::current_exe().map_err(|e| {
+                                                    format!("Nie można ustalić ścieżki programu: {e}")
+                                                })?;
+                                                crate::win_chrome::atomic_replace_exe(&current, &staged)?;
+                                                crate::win_chrome::update_uninstall_display_version(&ver);
+                                                Ok::<PathBuf, String>(current)
+                                            })
+                                            .await;
+                                            if let Some(d) = tmp_root {
+                                                let _ = tokio::fs::remove_dir_all(d).await;
+                                            }
+                                            match res {
+                                                Ok(Ok(exe)) => {
+                                                    emit(UpdateInstallStage::ReadyToRestart(exe));
+                                                }
+                                                Ok(Err(e)) => {
+                                                    emit(UpdateInstallStage::Failed(e));
+                                                }
+                                                Err(e) => {
+                                                    emit(UpdateInstallStage::Failed(e.to_string()));
+                                                }
+                                            }
                                         });
                                     }
                                     Cmd::Shutdown => unreachable!(),

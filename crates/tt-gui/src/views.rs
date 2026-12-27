@@ -2143,6 +2143,9 @@ pub fn render_modals(app: &mut TurboApp, ctx: &Context) {
     let mut submit_delete: Option<(Vec<String>, bool)> = None;
     let mut submit_move: Option<(String, String)> = None;
     let mut submit_tracker: Option<(String, String)> = None;
+    let mut submit_install_update: Option<tt_engine::UpdateCheckResponse> = None;
+    let mut submit_recheck_update = false;
+    let update_busy = app.update_install.as_ref().is_some_and(|s| s.is_busy());
 
     let modal = Modal::new(Id::new("tt-modal"))
         .frame(
@@ -2360,7 +2363,17 @@ pub fn render_modals(app: &mut TurboApp, ctx: &Context) {
                     });
                 }
                 Popup::UpdateResult(u) => {
-                    ui.label(RichText::new(l.tr("Sprawdzanie aktualizacji", "Update check")).font(font(18.0, true)).color(FG));
+                    let st = app.update_install.clone();
+                    let is_busy = st.as_ref().is_some_and(|s| s.is_busy());
+                    ui.label(
+                        RichText::new(if is_busy {
+                            l.tr("Aktualizowanie TurboTorrent", "Updating TurboTorrent")
+                        } else {
+                            l.tr("Sprawdzanie aktualizacji", "Update check")
+                        })
+                        .font(font(18.0, true))
+                        .color(FG),
+                    );
                     ui.add_space(8.0);
                     ui.label(format!(
                         "{}: v{}  →  {}",
@@ -2368,47 +2381,202 @@ pub fn render_modals(app: &mut TurboApp, ctx: &Context) {
                         u.current_version,
                         u.latest_version
                     ));
-                    ui.label(
-                        RichText::new(if u.update_available {
-                            l.tr("Dostępna nowa wersja na GitHub!", "New version available on GitHub!")
-                        } else {
-                            l.tr("Masz najnowszą wersję.", "You are up to date.")
-                        })
-                        .color(if u.update_available { ACCENT_GLOW } else { GREEN }),
-                    );
-                    if !u.release_notes.is_empty() {
-                        ui.add_space(6.0);
-                        ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                            ui.label(RichText::new(&u.release_notes).size(12.0).color(MUTE));
-                        });
-                    }
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(l.tr("Zamknij", "Close")).clicked() {
-                            keep = false;
+                    ui.add_space(6.0);
+
+                    if let Some(stage) = st {
+                        match stage {
+                            crate::backend::UpdateInstallStage::Downloading { done, total } => {
+                                let frac = if total > 0 {
+                                    (done as f32 / total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let txt = if total > 0 {
+                                    format!(
+                                        "{} {:.1} / {:.1} MB",
+                                        l.tr("Pobieranie aktualizacji…", "Downloading update…"),
+                                        done as f64 / 1_048_576.0,
+                                        total as f64 / 1_048_576.0
+                                    )
+                                } else {
+                                    format!(
+                                        "{} {:.1} MB",
+                                        l.tr("Pobieranie aktualizacji…", "Downloading update…"),
+                                        done as f64 / 1_048_576.0
+                                    )
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(txt);
+                                });
+                                ui.add_space(6.0);
+                                ui.add(ProgressBar::new(frac).desired_width(500.0).fill(PRIMARY));
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(l.tr(
+                                        "Po pobraniu aplikacja sama się zaktualizuje i uruchomi ponownie.",
+                                        "The app will update itself and restart automatically.",
+                                    ))
+                                    .size(12.0)
+                                    .color(MUTE),
+                                );
+                            }
+                            crate::backend::UpdateInstallStage::Verifying => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(l.tr(
+                                        "Weryfikacja sumy kontrolnej SHA-256…",
+                                        "Verifying SHA-256 checksum…",
+                                    ));
+                                });
+                                ui.add_space(6.0);
+                                ui.add(ProgressBar::new(0.86).desired_width(500.0).fill(PRIMARY));
+                            }
+                            crate::backend::UpdateInstallStage::Extracting => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(l.tr(
+                                        "Rozpakowywanie nowej wersji…",
+                                        "Extracting new version…",
+                                    ));
+                                });
+                                ui.add_space(6.0);
+                                ui.add(ProgressBar::new(0.93).desired_width(500.0).fill(PRIMARY));
+                            }
+                            crate::backend::UpdateInstallStage::Installing => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(l.tr(
+                                        "Podmienianie pliku i restart…",
+                                        "Replacing binary and restarting…",
+                                    ));
+                                });
+                                ui.add_space(6.0);
+                                ui.add(ProgressBar::new(0.99).desired_width(500.0).fill(PRIMARY));
+                            }
+                            crate::backend::UpdateInstallStage::ReadyToRestart(_) => {
+                                ui.label(
+                                    RichText::new(l.tr(
+                                        "Zainstalowano! Restartowanie aplikacji…",
+                                        "Installed! Restarting application…",
+                                    ))
+                                    .color(GREEN),
+                                );
+                            }
+                            crate::backend::UpdateInstallStage::Failed(err) => {
+                                ui.label(RichText::new(err).color(RED));
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button(l.tr("Zamknij", "Close")).clicked() {
+                                        keep = false;
+                                    }
+                                    if ui.button(l.tr("Otwórz Releases", "Open Releases")).clicked() {
+                                        crate::win_chrome::open_url(&u.download_url);
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let pr = ui.allocate_space(vec2(174.0, 34.0)).1;
+                                        if button(
+                                            ui,
+                                            pr,
+                                            "upd-retry",
+                                            l.tr("Spróbuj ponownie", "Try again"),
+                                            "refresh",
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            submit_install_update = Some(u.clone());
+                                        }
+                                    });
+                                });
+                            }
                         }
-                        if !u.download_url.is_empty() {
+                    } else {
+                        ui.label(
+                            RichText::new(if u.update_available {
+                                if u.asset_url.is_some() {
+                                    let mb = u.asset_size as f64 / 1_048_576.0;
+                                    if u.asset_size > 0 {
+                                        format!(
+                                            "{} ({mb:.1} MB)",
+                                            l.tr(
+                                                "Kliknij „Aktualizuj teraz”, aby pobrać, zweryfikować SHA-256 i automatycznie zrestartować",
+                                                "Click 'Update now' to download, verify SHA-256, and restart automatically",
+                                            )
+                                        )
+                                    } else {
+                                        l.tr(
+                                            "Kliknij „Aktualizuj teraz”, aby pobrać i automatycznie zaktualizować aplikację.",
+                                            "Click 'Update now' to download and auto-update the app.",
+                                        )
+                                        .to_string()
+                                    }
+                                } else {
+                                    l.tr(
+                                        "Dostępna nowa wersja (brak paczki Portable do auto-aktualizacji).",
+                                        "New version available (no Portable asset for auto-update).",
+                                    )
+                                    .to_string()
+                                }
+                            } else {
+                                l.tr("Masz najnowszą wersję.", "You are up to date.").to_string()
+                            })
+                            .color(if u.update_available { ACCENT_GLOW } else { GREEN }),
+                        );
+                        if !u.release_notes.is_empty() {
+                            ui.add_space(6.0);
+                            ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                                ui.label(RichText::new(&u.release_notes).size(12.0).color(MUTE));
+                            });
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(l.tr("Zamknij", "Close")).clicked() {
+                                keep = false;
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let pr = ui.allocate_space(vec2(168.0, 34.0)).1;
-                                if button(
+                                let pr = ui.allocate_space(vec2(174.0, 34.0)).1;
+                                if u.update_available && u.asset_url.is_some() {
+                                    if button(
+                                        ui,
+                                        pr,
+                                        "upd-install-now",
+                                        l.tr("Aktualizuj teraz", "Update now"),
+                                        "download",
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        submit_install_update = Some(u.clone());
+                                    }
+                                } else if u.update_available && !u.download_url.is_empty() {
+                                    if button(
+                                        ui,
+                                        pr,
+                                        "upd-open-gh",
+                                        l.tr("Otwórz Releases", "Open Releases"),
+                                        "download",
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        crate::win_chrome::open_url(&u.download_url);
+                                    }
+                                } else if button(
                                     ui,
                                     pr,
-                                    "upd-open-gh",
-                                    if u.update_available {
-                                        l.tr("Pobierz z GitHub", "Download from GitHub")
-                                    } else {
-                                        l.tr("Otwórz Releases", "Open Releases")
-                                    },
-                                    "download",
-                                    u.update_available,
+                                    "upd-recheck",
+                                    l.tr("Sprawdź ponownie", "Check again"),
+                                    "refresh",
+                                    false,
                                 )
                                 .clicked()
                                 {
-                                    crate::win_chrome::open_url(&u.download_url);
+                                    submit_recheck_update = true;
                                 }
                             });
-                        }
-                    });
+                        });
+                    }
                 }
             }
         });
@@ -2437,8 +2605,22 @@ pub fn render_modals(app: &mut TurboApp, ctx: &Context) {
     if let Some((id, url)) = submit_tracker {
         app.send(Cmd::AddTracker(id, url));
     }
+    if let Some(info) = submit_install_update {
+        app.update_install = Some(crate::backend::UpdateInstallStage::Downloading {
+            done: 0,
+            total: info.asset_size,
+        });
+        app.send(Cmd::InstallUpdate(info));
+        keep = true;
+    }
+    if submit_recheck_update {
+        app.update_install = None;
+        app.send(Cmd::CheckUpdate(app.config.update_check_url.clone(), false));
+    }
 
-    if keep && !modal.should_close() {
+    if keep && (!modal.should_close() || update_busy) {
         app.popup = Some(popup);
+    } else if !update_busy {
+        app.update_install = None;
     }
 }
