@@ -1,22 +1,10 @@
 # Produkty kompilacji Rust
-/engine/target/
 /target/
 /dist/
+target/
 *.pdb
 *.res
 *.o
-
-# Produkty kompilacji i pliki tymczasowe Flutter / Dart
-/app/build/
-/app/.dart_tool/
-/app/.flutter-plugins-dependencies
-/app/.pub-cache/
-/app/.pub/
-/app/coverage/
-/app/windows/flutter/ephemeral/
-/app/windows/x64/
-/app/windows/x86/
-/app/doc/api/
 
 # Pliki wykonywalne
 *.exe
@@ -30,9 +18,6 @@
 # IDE / system
 .idea/
 .vscode/
-*.iml
-*.ipr
-*.iws
 Thumbs.db
 Desktop.ini
 .DS_Store

@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    name: Build Windows x64 Release
+    name: Build Windows x64 Release (Pure Rust)
     runs-on: windows-latest
 
     steps:
@@ -25,41 +25,15 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: engine -> target
 
-      - name: Install Flutter stable SDK
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-
-      - name: Test and build Rust engine & installer
+      - name: Test and build TurboTorrent workspace
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Push-Location engine
           cargo test --workspace
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
           cargo build --release --workspace
           if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
-          Pop-Location
-
-      - name: Test and build Flutter Windows app
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          Push-Location app
-          flutter config --enable-windows-desktop
-          flutter pub get
-          if ($LASTEXITCODE -ne 0) { throw "flutter pub get failed" }
-          flutter analyze
-          if ($LASTEXITCODE -ne 0) { throw "flutter analyze failed" }
-          flutter test
-          if ($LASTEXITCODE -ne 0) { throw "flutter test failed" }
-          flutter build windows --release
-          if ($LASTEXITCODE -ne 0) { throw "flutter build windows --release failed" }
-          Pop-Location
 
       - name: Package Setup and Portable executables
         shell: pwsh
@@ -68,18 +42,23 @@ jobs:
           if ("${{ github.ref_type }}" -eq "tag") {
             $ver = "${{ github.ref_name }}".TrimStart("v")
           } else {
-            $pub = Get-Content "app\pubspec.yaml" -Raw
-            $ver = [regex]::Match($pub, '(?m)^version:\s*([^+\s]+)').Groups[1].Value
+            $toml = Get-Content "Cargo.toml" -Raw
+            $ver = [regex]::Match($toml, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
           }
           Write-Host "Packaging TurboTorrent v$ver"
 
-          $releaseDir = "app\build\windows\x64\runner\Release"
-          Copy-Item "engine\target\release\tt-daemon.exe" "$releaseDir\tt-daemon.exe" -Force
-          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          $stage = "target\release_bundle"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target\release\turbotorrent.exe" "$stage\turbotorrent.exe" -Force
+          foreach ($doc in @("README.md", "LICENSE")) {
+            if (Test-Path $doc) { Copy-Item $doc "$stage\$doc" -Force }
+          }
 
-          & "engine\target\release\tt-packager.exe" --source $releaseDir --stub "engine\target\release\tt-setup.exe" --output "dist\TurboTorrent-Setup-$ver.exe" --version $ver
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          & "target\release\tt-packager.exe" --source $stage --stub "target\release\tt-setup.exe" --output "dist\TurboTorrent-Setup-$ver.exe" --version $ver
           if ($LASTEXITCODE -ne 0) { throw "tt-packager (setup) failed" }
-          & "engine\target\release\tt-packager.exe" --source $releaseDir --stub "engine\target\release\tt-portable.exe" --output "dist\TurboTorrent-Portable-$ver.exe" --version $ver
+          & "target\release\tt-packager.exe" --source $stage --stub "target\release\tt-portable.exe" --output "dist\TurboTorrent-Portable-$ver.exe" --version $ver
           if ($LASTEXITCODE -ne 0) { throw "tt-packager (portable) failed" }
 
           Get-FileHash "dist\TurboTorrent-Setup-$ver.exe", "dist\TurboTorrent-Portable-$ver.exe" -Algorithm SHA256 |
