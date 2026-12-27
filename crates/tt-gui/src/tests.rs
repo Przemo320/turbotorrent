@@ -136,9 +136,19 @@ fn snapshot(w: usize, h: usize, name: &str, screen: Screen) {
 
     let mut images = HashMap::<TextureId, ColorImage>::new();
     let mut list = Vec::new();
-    for _ in 0..4 {
+    for step in 0..5 {
+        let mut events = Vec::new();
+        if name == "tt_settings_bottom" && step == 1 {
+            events.push(egui::Event::PointerMoved(pos2(w as f32 * 0.5, h as f32 * 0.5)));
+            events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -700.0),
+                modifiers: Default::default(),
+            });
+        }
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w as f32, h as f32))),
+            events,
             ..Default::default()
         };
         let out = ctx.run(input, |ctx| app.frame(ctx));
@@ -226,6 +236,8 @@ fn snapshot(w: usize, h: usize, name: &str, screen: Screen) {
 fn preview() {
     snapshot(1240, 800, "tt_transfers", Screen::Transfers);
     snapshot(1240, 800, "tt_settings", Screen::Settings);
+    snapshot(1240, 800, "tt_settings_bottom", Screen::Settings);
+    snapshot(960, 640, "tt_settings_narrow", Screen::Settings);
     snapshot(1240, 800, "tt_search", Screen::Search);
     snapshot(1240, 800, "tt_logs", Screen::Diagnostics);
 }

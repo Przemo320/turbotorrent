@@ -45,7 +45,7 @@ pub enum Cmd {
     ExportProviders(String),
     PortCheck,
     ListInterfaces,
-    CheckUpdate(String),
+    CheckUpdate(String, bool),
     Shutdown,
 }
 
@@ -75,7 +75,7 @@ pub enum Evt {
     DetectedIndexers(Vec<DetectedIndexer>),
     PortChecked(PortCheckResponse),
     Interfaces(Vec<NetworkInterfaceInfo>),
-    UpdateChecked(UpdateCheckResponse),
+    UpdateChecked(UpdateCheckResponse, bool),
     Toast(String, bool),
     ShutdownDone,
 }
@@ -419,7 +419,7 @@ impl EngineBridge {
                                     Cmd::ListInterfaces => {
                                         send(Evt::Interfaces(list_network_interfaces()));
                                     }
-                                    Cmd::CheckUpdate(url) => {
+                                    Cmd::CheckUpdate(url, silent) => {
                                         let eng = engine.clone();
                                         let tx = evt_tx.clone();
                                         let rp = std::sync::Arc::clone(&repaint);
@@ -429,8 +429,12 @@ impl EngineBridge {
                                                 current_version: Some(crate::theme::APP_VERSION.to_string()),
                                             };
                                             match eng.check_update(req).await {
-                                                Ok(u) => { let _ = tx.send(Evt::UpdateChecked(u)); }
-                                                Err(e) => { let _ = tx.send(Evt::Toast(format!("Aktualizacje: {e}"), true)); }
+                                                Ok(u) => { let _ = tx.send(Evt::UpdateChecked(u, silent)); }
+                                                Err(e) => {
+                                                    if !silent {
+                                                        let _ = tx.send(Evt::Toast(format!("Aktualizacje: {e}"), true));
+                                                    }
+                                                }
                                             }
                                             rp();
                                         });

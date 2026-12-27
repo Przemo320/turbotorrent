@@ -81,3 +81,66 @@ pub fn apply_window_style() -> bool {
 pub fn open_folder(path: &str) {
     imp::open_folder(path);
 }
+
+pub fn open_url(url: &str) {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        imp::open_folder(url);
+    }
+}
+
+#[cfg(windows)]
+pub fn is_autostart_enabled() -> bool {
+    std::process::Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "TurboTorrent",
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(not(windows))]
+pub fn is_autostart_enabled() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn set_autostart_enabled(enabled: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if enabled {
+        if let Ok(exe) = std::env::current_exe() {
+            let val = format!("\"{}\" --minimized", exe.display());
+            let _ = std::process::Command::new("reg.exe")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "TurboTorrent",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &val,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    } else {
+        let _ = std::process::Command::new("reg.exe")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "TurboTorrent",
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_autostart_enabled(_enabled: bool) {}

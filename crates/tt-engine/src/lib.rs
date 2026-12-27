@@ -1604,13 +1604,12 @@ impl TorrentEngine {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(cfg.update_check_url.trim())
+            .or_else(|| {
+                let c = cfg.update_check_url.trim();
+                (!c.is_empty()).then_some(c)
+            })
+            .unwrap_or("https://api.github.com/repos/Przemo320/turbotorrent/releases/latest")
             .to_string();
-        if url.is_empty() {
-            return Err(EngineError::InvalidRequest(
-                "brak skonfigurowanego adresu URL sprawdzania aktualizacji".into(),
-            ));
-        }
         let current_version = req
             .current_version
             .filter(|s| !s.trim().is_empty())
@@ -1619,9 +1618,11 @@ impl TorrentEngine {
         let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
         let json_val: serde_json::Value =
             if url.starts_with("http://") || url.starts_with("https://") {
-                let client = build_http_client(&url, bound_ip, ks, Duration::from_secs(8))?;
+                let client = build_http_client(&url, bound_ip, ks, Duration::from_secs(10))?;
                 let bytes = client
                     .get(&url)
+                    .header("User-Agent", format!("TurboTorrent/{current_version}"))
+                    .header("Accept", "application/vnd.github+json")
                     .send()
                     .await
                     .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
@@ -1640,24 +1641,30 @@ impl TorrentEngine {
 
         let latest_version = json_val
             .get("version")
+            .or_else(|| json_val.get("tag_name"))
+            .or_else(|| json_val.get("name"))
             .and_then(|v| v.as_str())
             .unwrap_or(&current_version)
             .trim()
             .to_string();
         let download_url = json_val
             .get("download_url")
+            .or_else(|| json_val.get("html_url"))
             .or_else(|| json_val.get("url"))
             .and_then(|v| v.as_str())
-            .unwrap_or("")
+            .unwrap_or("https://github.com/Przemo320/turbotorrent/releases")
             .trim()
             .to_string();
         let release_notes = json_val
             .get("notes")
             .or_else(|| json_val.get("release_notes"))
+            .or_else(|| json_val.get("body"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim()
-            .to_string();
+            .chars()
+            .take(1200)
+            .collect::<String>();
 
         let update_available = is_newer_version(&current_version, &latest_version);
 

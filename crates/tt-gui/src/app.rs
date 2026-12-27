@@ -132,6 +132,19 @@ pub struct TurboApp {
     // Konfiguracja i kategorie
     pub config: EngineConfig,
     pub config_draft: EngineConfig,
+    pub cfg_port: String,
+    pub cfg_max_peers: String,
+    pub cfg_dl: String,
+    pub cfg_ul: String,
+    pub cfg_act_dl: String,
+    pub cfg_act_ul: String,
+    pub cfg_cache: String,
+    pub cfg_sched_start: String,
+    pub cfg_sched_end: String,
+    pub cfg_sched_dl: String,
+    pub cfg_sched_ul: String,
+    pub cfg_autostart: bool,
+    pub latest_update: Option<UpdateCheckResponse>,
     pub categories: Vec<CategoryConfig>,
     pub new_cat_name: String,
     pub new_cat_color: String,
@@ -237,6 +250,19 @@ impl TurboApp {
 
             config: EngineConfig::default(),
             config_draft: EngineConfig::default(),
+            cfg_port: "51413".into(),
+            cfg_max_peers: "800".into(),
+            cfg_dl: "0".into(),
+            cfg_ul: "0".into(),
+            cfg_act_dl: "5".into(),
+            cfg_act_ul: "5".into(),
+            cfg_cache: "128".into(),
+            cfg_sched_start: "8".into(),
+            cfg_sched_end: "22".into(),
+            cfg_sched_dl: "0".into(),
+            cfg_sched_ul: "0".into(),
+            cfg_autostart: false,
+            latest_update: None,
             categories: Vec::new(),
             new_cat_name: String::new(),
             new_cat_color: "#2F6BFF".into(),
@@ -304,9 +330,39 @@ impl TurboApp {
         }
         if matches!(next, Screen::Settings) {
             self.config_draft = self.config.clone();
+            self.sync_cfg_buffers();
+            self.cfg_autostart = crate::win_chrome::is_autostart_enabled();
             self.send(Cmd::ListInterfaces);
         }
         self.screen = next;
+    }
+
+    pub fn sync_cfg_buffers(&mut self) {
+        self.cfg_port = self.config_draft.listen_port.to_string();
+        self.cfg_max_peers = self.config_draft.max_peers_per_torrent.to_string();
+        self.cfg_dl = self.config_draft.max_download_kbps.to_string();
+        self.cfg_ul = self.config_draft.max_upload_kbps.to_string();
+        self.cfg_act_dl = self.config_draft.max_active_downloads.to_string();
+        self.cfg_act_ul = self.config_draft.max_active_seeds.to_string();
+        self.cfg_cache = self.config_draft.write_cache_mb.to_string();
+        self.cfg_sched_start = self.config_draft.scheduler_start_hour.to_string();
+        self.cfg_sched_end = self.config_draft.scheduler_end_hour.to_string();
+        self.cfg_sched_dl = self.config_draft.scheduler_dl_kbps.to_string();
+        self.cfg_sched_ul = self.config_draft.scheduler_ul_kbps.to_string();
+    }
+
+    pub fn commit_cfg_buffers(&mut self) {
+        if let Ok(v) = self.cfg_port.trim().parse() { self.config_draft.listen_port = v; }
+        if let Ok(v) = self.cfg_max_peers.trim().parse() { self.config_draft.max_peers_per_torrent = v; }
+        if let Ok(v) = self.cfg_dl.trim().parse() { self.config_draft.max_download_kbps = v; }
+        if let Ok(v) = self.cfg_ul.trim().parse() { self.config_draft.max_upload_kbps = v; }
+        if let Ok(v) = self.cfg_act_dl.trim().parse() { self.config_draft.max_active_downloads = v; }
+        if let Ok(v) = self.cfg_act_ul.trim().parse() { self.config_draft.max_active_seeds = v; }
+        if let Ok(v) = self.cfg_cache.trim().parse() { self.config_draft.write_cache_mb = v; }
+        if let Ok(v) = self.cfg_sched_start.trim().parse::<u8>() { self.config_draft.scheduler_start_hour = v.min(23); }
+        if let Ok(v) = self.cfg_sched_end.trim().parse::<u8>() { self.config_draft.scheduler_end_hour = v.min(23); }
+        if let Ok(v) = self.cfg_sched_dl.trim().parse() { self.config_draft.scheduler_dl_kbps = v; }
+        if let Ok(v) = self.cfg_sched_ul.trim().parse() { self.config_draft.scheduler_ul_kbps = v; }
     }
 
     pub fn open_add_modal(&mut self, initial: String) {
@@ -451,6 +507,8 @@ impl TurboApp {
                     self.listen_port = r.listen_port;
                     self.config = r.config.clone();
                     self.config_draft = r.config;
+                    self.sync_cfg_buffers();
+                    self.cfg_autostart = crate::win_chrome::is_autostart_enabled();
                     self.categories = r.categories;
                     self.rss = r.rss;
                     self.providers = r.providers;
@@ -458,6 +516,7 @@ impl TurboApp {
                     if self.splash_start.is_none() {
                         self.splash_start = Some(Instant::now());
                     }
+                    self.send(Cmd::CheckUpdate(self.config.update_check_url.clone(), true));
                     let inputs = std::mem::take(&mut self.pending_inputs);
                     for inp in inputs {
                         self.open_add_modal(inp);
@@ -510,6 +569,7 @@ impl TurboApp {
                 Evt::Config(cfg) => {
                     self.config = *cfg.clone();
                     self.config_draft = *cfg;
+                    self.sync_cfg_buffers();
                 }
                 Evt::Categories(cats) => self.categories = cats,
                 Evt::Rss(rss) => self.rss = *rss,
@@ -530,8 +590,23 @@ impl TurboApp {
                 Evt::Interfaces(list) => {
                     self.interfaces = list;
                 }
-                Evt::UpdateChecked(u) => {
-                    self.popup = Some(Popup::UpdateResult(u));
+                Evt::UpdateChecked(u, silent) => {
+                    if u.update_available {
+                        self.latest_update = Some(u.clone());
+                        if silent {
+                            self.notify(
+                                format!(
+                                    "{}: {}",
+                                    self.lang.tr("Dostępna nowa wersja", "Update available"),
+                                    u.latest_version
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    if !silent {
+                        self.popup = Some(Popup::UpdateResult(u));
+                    }
                 }
                 Evt::Toast(msg, err) => self.notify(msg, err),
                 Evt::ShutdownDone => {
@@ -652,7 +727,22 @@ impl TurboApp {
 
                 draw_bubbles(ui.painter(), rc(full.left(), full.top(), full.width(), full.height() - STATUS_H));
                 let section = self.section_label().to_owned();
-                window_bar(ui, rc(full.left(), full.top(), full.width(), WIN_BAR_H), &self.logo, &section, self.lang);
+                let update_badge = self.latest_update.as_ref().map(|u| u.latest_version.as_str());
+                let badge_clicked = window_bar(
+                    ui,
+                    rc(full.left(), full.top(), full.width(), WIN_BAR_H),
+                    &self.logo,
+                    &section,
+                    self.lang,
+                    update_badge,
+                );
+                if badge_clicked {
+                    if let Some(info) = self.latest_update.clone() {
+                        self.popup = Some(Popup::UpdateResult(info));
+                    } else {
+                        self.send(Cmd::CheckUpdate(self.config.update_check_url.clone(), false));
+                    }
+                }
 
                 let body = rc(
                     full.left(),

@@ -366,7 +366,14 @@ pub fn glyph(p: &Painter, at: Pos2, name: &str, c: Color32) {
 }
 
 /// Górny pasek okna w stylu Kadr (ikona + TurboTorrent | sekcja + v1.0.0 + przyciski min/max/close).
-pub fn window_bar(ui: &mut Ui, r: Rect, logo: &TextureHandle, section: &str, lang: Lang) {
+pub fn window_bar(
+    ui: &mut Ui,
+    r: Rect,
+    logo: &TextureHandle,
+    section: &str,
+    lang: Lang,
+    update_ver: Option<&str>,
+) -> bool {
     let p = ui.painter().clone();
     p.rect_filled(r, 0, BG);
 
@@ -385,7 +392,7 @@ pub fn window_bar(ui: &mut Ui, r: Rect, logo: &TextureHandle, section: &str, lan
             .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     }
 
-    // Ikona + nazwa + separator + sekcja + pigułka wersji
+    // Ikona + nazwa + separator + sekcja + pigułka wersji (klikalna — sprawdza aktualizacje na GitHub)
     let icon_r = rc(r.left() + 18.0, r.center().y - 14.0, 28.0, 28.0);
     Image::new((logo.id(), icon_r.size()))
         .corner_radius(8)
@@ -411,6 +418,7 @@ pub fn window_bar(ui: &mut Ui, r: Rect, logo: &TextureHandle, section: &str, lan
             .x;
         cur_x += sw + 10.0;
     }
+    let mut badge_clicked = false;
     let badge = format!("v{APP_VERSION}");
     let bw = p
         .layout_no_wrap(badge.clone(), font(11.5, true), MUTE)
@@ -418,8 +426,52 @@ pub fn window_bar(ui: &mut Ui, r: Rect, logo: &TextureHandle, section: &str, lan
         .x
         + 18.0;
     let br = rc(cur_x, r.center().y - 11.0, bw, 22.0);
-    card(&p, br, 9, ACTIVE, LINE);
-    center_tx(&p, br.center(), &badge, 11.5, true, MUTE);
+    let bresp = hit(ui, br, "tt-ver-badge")
+        .on_hover_text(lang.tr("Sprawdź aktualizacje na GitHub", "Check updates on GitHub"));
+    card(
+        &p,
+        br,
+        9,
+        if bresp.hovered() { HOVER } else { ACTIVE },
+        if update_ver.is_some() || bresp.hovered() {
+            ACCENT_GLOW
+        } else {
+            LINE
+        },
+    );
+    center_tx(
+        &p,
+        br.center(),
+        &badge,
+        11.5,
+        true,
+        if update_ver.is_some() { ACCENT_GLOW } else { MUTE },
+    );
+    if bresp.clicked() {
+        badge_clicked = true;
+    }
+    if let Some(new_v) = update_ver {
+        let ux = br.right() + 8.0;
+        let utxt = format!("{} {new_v}", lang.tr("Nowa wersja", "Update"));
+        let uw = p
+            .layout_no_wrap(utxt.clone(), font(11.0, true), FG)
+            .size()
+            .x
+            + 18.0;
+        let ur = rc(ux, r.center().y - 11.0, uw, 22.0);
+        let uresp = hit(ui, ur, "tt-upd-badge");
+        card(
+            &p,
+            ur,
+            9,
+            if uresp.hovered() { PRIMARY_HOVER } else { PRIMARY },
+            ACCENT_GLOW,
+        );
+        center_tx(&p, ur.center(), &utxt, 11.0, true, FG);
+        if uresp.clicked() {
+            badge_clicked = true;
+        }
+    }
 
     // Przyciski okna
     let by = r.center().y - btn_h * 0.5;
@@ -487,6 +539,7 @@ pub fn window_bar(ui: &mut Ui, r: Rect, logo: &TextureHandle, section: &str, lan
             }
         }
     }
+    badge_clicked
 }
 
 pub fn toolbar_icon_btn(
