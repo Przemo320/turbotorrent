@@ -1,0 +1,21 @@
+[package]
+name = "tt-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tt-packager"
+path = "src/bin/tt_packager.rs"
+
+[[bin]]
+name = "tt-setup"
+path = "src/bin/tt_setup.rs"
+
+[[bin]]
+name = "tt-portable"
+path = "src/bin/tt_portable.rs"
+
+[dependencies]
+sha2.workspace = true
+hex.workspace = true

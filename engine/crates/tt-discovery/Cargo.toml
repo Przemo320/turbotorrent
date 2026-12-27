@@ -1,0 +1,17 @@
+[package]
+name = "tt-discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tt-bencode = { path = "../tt-bencode" }
+tt-proto = { path = "../tt-proto" }
+bytes.workspace = true
+hex.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true

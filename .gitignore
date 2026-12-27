@@ -1,0 +1,38 @@
+# Produkty kompilacji Rust
+/engine/target/
+/target/
+/dist/
+*.pdb
+*.res
+*.o
+
+# Produkty kompilacji i pliki tymczasowe Flutter / Dart
+/app/build/
+/app/.dart_tool/
+/app/.flutter-plugins-dependencies
+/app/.pub-cache/
+/app/.pub/
+/app/coverage/
+/app/windows/flutter/ephemeral/
+/app/windows/x64/
+/app/windows/x86/
+/app/doc/api/
+
+# Pliki wykonywalne
+*.exe
+
+# Klucze i certyfikaty podpisywania (nigdy nie commituj!)
+*.pfx
+*.p12
+*.key
+*.cer
+
+# IDE / system
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+Thumbs.db
+Desktop.ini
+.DS_Store

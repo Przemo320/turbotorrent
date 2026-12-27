@@ -1,0 +1,31 @@
+[package]
+name = "tt-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tt-bencode = { path = "../tt-bencode" }
+tt-proto = { path = "../tt-proto" }
+tt-discovery = { path = "../tt-discovery" }
+tt-storage = { path = "../tt-storage" }
+bytes.workspace = true
+futures.workspace = true
+hex.workspace = true
+rand.workspace = true
+regex-automata.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
