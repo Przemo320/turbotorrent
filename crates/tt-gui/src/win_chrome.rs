@@ -90,6 +90,8 @@ pub fn open_url(url: &str) {
 
 #[cfg(windows)]
 pub fn is_autostart_enabled() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::process::Command::new("reg.exe")
         .args([
             "query",
@@ -97,6 +99,7 @@ pub fn is_autostart_enabled() -> bool {
             "/v",
             "TurboTorrent",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .is_ok_and(|o| o.status.success())
 }
