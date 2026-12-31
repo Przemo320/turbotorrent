@@ -1,9 +1,12 @@
 pub mod ip_filter;
 pub mod logs;
+mod maintenance;
 pub mod net_if;
 pub mod picker;
+mod releases;
 pub mod rss;
 pub mod search;
+mod search_api;
 pub mod session;
 pub mod types;
 
@@ -28,9 +31,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
 use tokio::time::timeout;
-use tt_discovery::{
-    DhtNode, LpdService, NatMapper, TrackerClient, UtpMultiplexer, WebSeedClient,
-};
+use tt_discovery::{DhtNode, LpdService, NatMapper, TrackerClient, UtpMultiplexer, WebSeedClient};
 use tt_proto::{
     accept_plain_or_mse, create_torrent_from_path, CreateTorrentSpec, Handshake, MagnetUri,
     TorrentMeta, HANDSHAKE_LEN,
@@ -101,8 +102,11 @@ struct EngineInner {
     nat: NatMapper,
     lpd: Arc<StdRwLock<Option<LpdService>>>,
     utp: Arc<StdRwLock<Option<UtpMultiplexer>>>,
+    accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     net_stop: Mutex<Option<Arc<Notify>>>,
     rebind_lock: Mutex<()>,
+    save_lock: Mutex<()>,
+    stopped: std::sync::atomic::AtomicBool,
     limiter: Arc<SharedBandwidthLimiter>,
     rss: Arc<RssManager>,
     search: Arc<SearchManager>,
@@ -150,6 +154,11 @@ fn build_http_client(
     let mut builder = reqwest::Client::builder()
         .user_agent("TurboTorrent/1.0.0")
         .timeout(timeout_dur);
+    if loopback && (killswitch || bind_ip.is_some()) {
+        builder = builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+    }
     if !loopback {
         if let Some(ip) = bind_ip {
             builder = builder.local_address(ip);
@@ -200,10 +209,12 @@ impl TorrentEngine {
         let rss_path = cfg_dir.join("rss.json");
         let search_path = cfg_dir.join("search_providers.json");
 
-        let mut config: EngineConfig = std::fs::read(&config_path)
-            .ok()
-            .and_then(|raw| serde_json::from_slice(&raw).ok())
-            .unwrap_or_default();
+        let mut config: EngineConfig = match std::fs::read(&config_path) {
+            Ok(raw) => serde_json::from_slice(&raw)
+                .map_err(|e| EngineError::InvalidRequest(format!("config.json: {e}")))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => EngineConfig::default(),
+            Err(e) => return Err(e.into()),
+        };
 
         let categories: Vec<CategoryConfig> = std::fs::read(&categories_path)
             .ok()
@@ -247,8 +258,11 @@ impl TorrentEngine {
             nat,
             lpd: Arc::new(StdRwLock::new(None)),
             utp: Arc::new(StdRwLock::new(None)),
+            accept_task: Mutex::new(None),
             net_stop: Mutex::new(None),
             rebind_lock: Mutex::new(()),
+            save_lock: Mutex::new(()),
+            stopped: std::sync::atomic::AtomicBool::new(false),
             limiter,
             rss,
             search,
@@ -284,6 +298,7 @@ impl TorrentEngine {
 
         engine.spawn_telemetry_broadcaster();
         engine.spawn_background_maintenance();
+        engine.spawn_housekeeping();
         engine.restore_persisted_sessions().await;
         engine.reconcile_queue().await;
         Ok(engine)
@@ -299,6 +314,10 @@ impl TorrentEngine {
         let _guard = self.inner.rebind_lock.lock().await;
 
         // Shut down existing network listeners cleanly before binding new sockets.
+        if let Some(task) = self.inner.accept_task.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
         if let Some(prev_stop) = self.inner.net_stop.lock().await.take() {
             prev_stop.notify_waiters();
         }
@@ -309,8 +328,8 @@ impl TorrentEngine {
             prev_lpd.shutdown();
         }
         if let Some(prev_dht) = self.inner.dht.write().ok().and_then(|mut g| g.take()) {
-            let _ = prev_dht.save_state(&self.inner.dht_state_path).await;
             prev_dht.shutdown();
+            let _ = prev_dht.save_state(&self.inner.dht_state_path).await;
         }
         let _ = self.inner.nat.unmap_ports().await;
 
@@ -361,7 +380,7 @@ impl TorrentEngine {
         }
 
         let (lpd_tx, mut lpd_rx) = mpsc::channel::<([u8; 20], SocketAddr)>(256);
-        let lpd = if cfg.enable_lpd {
+        let lpd = if cfg.enable_lpd && bound_ip.is_none() {
             Some(LpdService::start_on(bound_ip, lpd_tx).await)
         } else {
             None
@@ -369,7 +388,7 @@ impl TorrentEngine {
         if let Ok(mut g) = self.inner.lpd.write() {
             *g = lpd;
         }
-        if cfg.enable_lpd {
+        if cfg.enable_lpd && bound_ip.is_none() {
             let lpd_inner = Arc::clone(&self.inner);
             let stop_lpd = Arc::clone(&stop_notify);
             tokio::spawn(async move {
@@ -378,11 +397,10 @@ impl TorrentEngine {
                         _ = stop_lpd.notified() => break,
                         res = lpd_rx.recv() => res,
                     };
-                    let Some((ih, addr)) = msg else { break; };
-                    if lpd_inner
-                        .killswitch_active
-                        .load(AtomicOrdering::Relaxed)
-                    {
+                    let Some((ih, addr)) = msg else {
+                        break;
+                    };
+                    if lpd_inner.killswitch_active.load(AtomicOrdering::Relaxed) {
                         continue;
                     }
                     if let Some(handle) = lpd_inner.sessions.read().await.get(&ih).cloned() {
@@ -416,7 +434,9 @@ impl TorrentEngine {
                         _ = stop_utp.notified() => break,
                         res = utp_in_rx.recv() => res,
                     };
-                    let Some((stream, addr)) = item else { break; };
+                    let Some((stream, addr)) = item else {
+                        break;
+                    };
                     let eng = Arc::clone(&utp_inner);
                     tokio::spawn(async move {
                         if eng.killswitch_active.load(AtomicOrdering::Relaxed) {
@@ -436,9 +456,11 @@ impl TorrentEngine {
                         }
                         let known_hashes: Vec<[u8; 20]> =
                             eng.sessions.read().await.keys().copied().collect();
-                        let Ok(Ok((mut peer_stream, mse_hash))) =
-                            timeout(Duration::from_secs(5), accept_plain_or_mse(stream, &known_hashes))
-                                .await
+                        let Ok(Ok((mut peer_stream, mse_hash))) = timeout(
+                            Duration::from_secs(5),
+                            accept_plain_or_mse(stream, &known_hashes),
+                        )
+                        .await
                         else {
                             return;
                         };
@@ -488,22 +510,24 @@ impl TorrentEngine {
             });
         }
 
-        self.spawn_inbound_accept_loop(listener, stop_notify);
+        *self.inner.accept_task.lock().await =
+            Some(self.spawn_inbound_accept_loop(listener, stop_notify));
         Ok(actual_port)
     }
 
     async fn save_persisted_sessions(&self) {
+        let _lock = self.inner.save_lock.lock().await;
         let list = self.inner.persisted.read().await.clone();
-        if let Ok(json) = serde_json::to_vec_pretty(&list) {
-            let _ = tokio::fs::write(&self.inner.sessions_path, json).await;
+        let path = self.inner.sessions_path.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || maintenance::save(&path, &list))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        {
+            logs::push_log("ERROR", "session", e.to_string());
         }
     }
-
     async fn restore_persisted_sessions(&self) {
-        let Ok(raw) = tokio::fs::read(&self.inner.sessions_path).await else {
-            return;
-        };
-        let Ok(items) = serde_json::from_slice::<Vec<PersistedSession>>(&raw) else {
+        let Some(items) = maintenance::load(&self.inner.sessions_path) else {
             return;
         };
         let cfg = self.inner.config.read().await.clone();
@@ -617,7 +641,10 @@ impl TorrentEngine {
         self.inner.config.read().await.clone()
     }
 
-    pub async fn update_config(&self, mut new_cfg: EngineConfig) -> Result<EngineConfig, EngineError> {
+    pub async fn update_config(
+        &self,
+        mut new_cfg: EngineConfig,
+    ) -> Result<EngineConfig, EngineError> {
         new_cfg.max_peers_per_torrent = new_cfg.max_peers_per_torrent.clamp(10, 2000);
         new_cfg.write_cache_mb = new_cfg.write_cache_mb.clamp(8, 2048);
         new_cfg.scheduler_start_hour = new_cfg.scheduler_start_hour.min(23);
@@ -639,6 +666,11 @@ impl TorrentEngine {
             || new_cfg.enable_upnp != old_cfg.enable_upnp;
 
         if needs_rebind {
+            if killswitch || prev_ip != bound_ip {
+                for h in self.inner.sessions.read().await.values() {
+                    h.cancel_network();
+                }
+            }
             let actual_port = self
                 .bind_network_listeners(&new_cfg, bound_ip, killswitch, false)
                 .await?;
@@ -663,7 +695,7 @@ impl TorrentEngine {
             *guard = new_cfg.clone();
         }
         if let Ok(json) = serde_json::to_vec_pretty(&new_cfg) {
-            let _ = tokio::fs::write(&self.inner.config_path, json).await;
+            maintenance::atomic(&self.inner.config_path, &json)?;
         }
 
         let sessions: Vec<TorrentHandle> =
@@ -682,9 +714,15 @@ impl TorrentEngine {
         Ok(new_cfg)
     }
 
-    pub async fn preview_torrent(&self, req: AddTorrentRequest) -> Result<TorrentPreview, EngineError> {
-        let meta = if let Some(path_str) =
-            req.torrent_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    pub async fn preview_torrent(
+        &self,
+        req: AddTorrentRequest,
+    ) -> Result<TorrentPreview, EngineError> {
+        let meta = if let Some(path_str) = req
+            .torrent_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
             let bytes = tokio::fs::read(path_str).await?;
             TorrentMeta::from_torrent_bytes(&bytes)?
@@ -746,11 +784,13 @@ impl TorrentEngine {
 
         let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
         let (meta_opt, magnet_opt, info_hash, raw_torrent_bytes, mag_str) = if let Some(path_str) =
-            req.torrent_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            req.torrent_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             let bytes = if path_str.starts_with("http://") || path_str.starts_with("https://") {
-                let client =
-                    build_http_client(path_str, bound_ip, ks, Duration::from_secs(15))?;
+                let client = build_http_client(path_str, bound_ip, ks, Duration::from_secs(15))?;
                 let resp = client
                     .get(path_str)
                     .send()
@@ -837,6 +877,29 @@ impl TorrentEngine {
             (final_dir.clone(), String::new())
         };
 
+        maintenance::check_disk(&target_dir, meta_opt.as_deref(), &cfg)?;
+        let pending_final_dir = if let Some(meta) = meta_opt.as_ref().filter(|m| m.files.len() == 1)
+        {
+            let ext = meta.files[0]
+                .path
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("");
+            if !ext.is_empty()
+                && !cfg.sort_destination.trim().is_empty()
+                && cfg
+                    .sort_extension
+                    .split(',')
+                    .any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext))
+                && PathBuf::from(&cfg.sort_destination) != target_dir
+            {
+                cfg.sort_destination.clone()
+            } else {
+                pending_final_dir
+            }
+        } else {
+            pending_final_dir
+        };
         let should_queue_now = cfg.max_active_downloads > 0
             && self.active_download_count().await >= cfg.max_active_downloads;
 
@@ -889,7 +952,11 @@ impl TorrentEngine {
         }
 
         let summary = handle.summary();
-        crate::logs::push_log("INFO", "engine", format!("Dodano torrent: „{}”", summary.name));
+        crate::logs::push_log(
+            "INFO",
+            "engine",
+            format!("Dodano torrent: „{}”", summary.name),
+        );
         self.inner.sessions.write().await.insert(info_hash, handle);
         self.inner.order.write().await.push(info_hash);
         self.inner.persisted.write().await.push(PersistedSession {
@@ -1045,7 +1112,11 @@ impl TorrentEngine {
         crate::logs::push_log(
             "INFO",
             "creator",
-            format!("Utworzono plik .torrent: {} ({})", out.display(), meta.info_hash_hex()),
+            format!(
+                "Utworzono plik .torrent: {} ({})",
+                out.display(),
+                meta.info_hash_hex()
+            ),
         );
 
         Ok(CreateTorrentResponse {
@@ -1467,10 +1538,16 @@ impl TorrentEngine {
         self.inner.rss.get_state().await
     }
 
-    pub async fn download_rss_item(&self, link: String, category: Option<String>) -> Result<TorrentSummary, EngineError> {
+    pub async fn download_rss_item(
+        &self,
+        link: String,
+        category: Option<String>,
+    ) -> Result<TorrentSummary, EngineError> {
         let trimmed = link.trim().to_string();
         if trimmed.is_empty() {
-            return Err(EngineError::InvalidRequest("pusty adres elementu RSS".into()));
+            return Err(EngineError::InvalidRequest(
+                "pusty adres elementu RSS".into(),
+            ));
         }
         let mut req = AddTorrentRequest {
             category: category.clone(),
@@ -1538,10 +1615,8 @@ impl TorrentEngine {
                                     .get("open")
                                     .and_then(|v| v.as_bool())
                                     .or_else(|| val.get("reachable").and_then(|v| v.as_bool()));
-                                external_ip = val
-                                    .get("ip")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string);
+                                external_ip =
+                                    val.get("ip").and_then(|v| v.as_str()).map(str::to_string);
                             }
                         }
                     }
@@ -1555,10 +1630,8 @@ impl TorrentEngine {
                 if let Ok(resp) = client.get("https://api.ipify.org?format=json").send().await {
                     if let Ok(bytes) = resp.bytes().await {
                         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                            external_ip = val
-                                .get("ip")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
+                            external_ip =
+                                val.get("ip").and_then(|v| v.as_str()).map(str::to_string);
                         }
                     }
                 }
@@ -1597,315 +1670,15 @@ impl TorrentEngine {
         }
     }
 
-    pub async fn check_update(&self, req: UpdateCheckRequest) -> Result<UpdateCheckResponse, EngineError> {
-        let cfg = self.inner.config.read().await.clone();
-        let url = req
-            .url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let c = cfg.update_check_url.trim();
-                (!c.is_empty()).then_some(c)
-            })
-            .unwrap_or("https://api.github.com/repos/Przemo320/turbotorrent/releases/latest")
-            .to_string();
-        let current_version = req
-            .current_version
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "1.0.0".to_string());
-
-        let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
-        let json_val: serde_json::Value =
-            if url.starts_with("http://") || url.starts_with("https://") {
-                let client = build_http_client(&url, bound_ip, ks, Duration::from_secs(10))?;
-                let bytes = client
-                    .get(&url)
-                    .header("User-Agent", format!("TurboTorrent/{current_version}"))
-                    .header("Accept", "application/vnd.github+json")
-                    .send()
-                    .await
-                    .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
-                    .error_for_status()
-                    .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
-                    .bytes()
-                    .await
-                    .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
-                serde_json::from_slice(&bytes)
-                    .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
-            } else {
-                let raw = tokio::fs::read_to_string(&url).await?;
-                serde_json::from_str(&raw)
-                    .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
-            };
-
-        let latest_version = json_val
-            .get("version")
-            .or_else(|| json_val.get("tag_name"))
-            .or_else(|| json_val.get("name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(&current_version)
-            .trim()
-            .to_string();
-        let download_url = json_val
-            .get("download_url")
-            .or_else(|| json_val.get("html_url"))
-            .or_else(|| json_val.get("url"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("https://github.com/Przemo320/turbotorrent/releases")
-            .trim()
-            .to_string();
-        let release_notes = json_val
-            .get("notes")
-            .or_else(|| json_val.get("release_notes"))
-            .or_else(|| json_val.get("body"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(1200)
-            .collect::<String>();
-
-        let (asset_name, asset_url, asset_size, sha256_url) = pick_release_assets(&json_val);
-        let update_available = is_newer_version(&current_version, &latest_version);
-
-        Ok(UpdateCheckResponse {
-            current_version,
-            latest_version,
-            update_available,
-            download_url,
-            release_notes,
-            checked_url: url,
-            asset_name,
-            asset_url,
-            asset_size,
-            sha256_url,
-        })
-    }
-
-    pub async fn download_update_asset<F>(
-        &self,
-        info: &UpdateCheckResponse,
-        on_progress: F,
-    ) -> Result<PathBuf, EngineError>
-    where
-        F: Fn(u64, u64) + Send + Sync + 'static,
-    {
-        use tokio::io::AsyncWriteExt;
-
-        let url = info.asset_url.as_deref().ok_or_else(|| {
-            EngineError::InvalidRequest(
-                "To wydanie nie zawiera paczki TurboTorrent-Portable-*.exe.".into(),
-            )
-        })?;
-        let name = info.asset_name.as_deref().ok_or_else(|| {
-            EngineError::InvalidRequest("Brak nazwy pliku aktualizacji.".into())
-        })?;
-        if !is_allowed_update_download_url(url) {
-            return Err(EngineError::InvalidRequest(
-                "Niedozwolony adres pobierania aktualizacji.".into(),
-            ));
-        }
-
-        let cfg = self.inner.config.read().await.clone();
-        let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
-        let client = build_http_client(url, bound_ip, ks, Duration::from_secs(300))?;
-
-        let ver_clean = sanitize_update_version(&info.latest_version);
-        let tmp_dir = std::env::temp_dir().join(format!("turbotorrent-update-{ver_clean}"));
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-        tokio::fs::create_dir_all(&tmp_dir).await?;
-        let dest = tmp_dir.join(name);
-
-        let mut resp = client
-            .get(url)
-            .header("User-Agent", format!("TurboTorrent/{}", info.current_version))
-            .send()
-            .await
-            .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
-            .error_for_status()
-            .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
-
-        let total = resp.content_length().unwrap_or(info.asset_size);
-        on_progress(0, total);
-
-        let mut file = tokio::fs::File::create(&dest).await?;
-        let mut downloaded = 0u64;
-        let mut last_reported = 0u64;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
-        {
-            file.write_all(&chunk).await?;
-            downloaded += chunk.len() as u64;
-            if downloaded - last_reported >= 64 * 1024 || (total > 0 && downloaded >= total) {
-                on_progress(downloaded, total);
-                last_reported = downloaded;
-            }
-        }
-        file.flush().await?;
-        drop(file);
-
-        if downloaded == 0 {
-            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-            return Err(EngineError::InvalidRequest(
-                "Pobrany plik aktualizacji jest pusty.".into(),
-            ));
-        }
-        if info.asset_size > 0 && downloaded != info.asset_size {
-            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-            return Err(EngineError::InvalidRequest(format!(
-                "Rozmiar pobranego pliku nie zgadza się ({downloaded} B zamiast {} B).",
-                info.asset_size
-            )));
-        }
-        on_progress(downloaded, downloaded.max(total));
-        Ok(dest)
-    }
-
-    pub async fn verify_update_sha256(
-        &self,
-        info: &UpdateCheckResponse,
-        portable_exe: &std::path::Path,
-    ) -> Result<(), EngineError> {
-        verify_pe_magic(portable_exe).map_err(EngineError::InvalidRequest)?;
-
-        let (Some(sha_url), Some(name)) = (info.sha256_url.as_deref(), info.asset_name.as_deref())
-        else {
-            return Ok(());
-        };
-        if !is_allowed_update_download_url(sha_url) {
-            return Ok(());
-        }
-
-        let cfg = self.inner.config.read().await.clone();
-        let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
-        let client = build_http_client(sha_url, bound_ip, ks, Duration::from_secs(15))?;
-        let text = match client
-            .get(sha_url)
-            .header("User-Agent", format!("TurboTorrent/{}", info.current_version))
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
-            _ => return Ok(()),
-        };
-
-        if let Some(expected) = parse_sha256_sum(&text, name) {
-            let path = portable_exe.to_path_buf();
-            let actual = tokio::task::spawn_blocking(move || compute_file_sha256(&path))
-                .await
-                .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
-                .map_err(EngineError::InvalidRequest)?;
-            if actual != expected {
-                return Err(EngineError::InvalidRequest(
-                    "Suma kontrolna SHA-256 pobranego pliku nie zgadza się — przerwano aktualizację."
-                        .into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn get_search_providers(&self) -> Vec<SearchProvider> {
-        self.inner.search.get_providers().await
-    }
-
-    pub async fn update_search_providers(
-        &self,
-        list: Vec<SearchProvider>,
-    ) -> Vec<SearchProvider> {
-        self.inner.search.update_providers(list).await
-    }
-
-    pub async fn test_search_provider(&self, provider: SearchProvider) -> TestProviderResponse {
-        let cfg = self.inner.config.read().await.clone();
-        let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
-        if ks && !is_loopback_url(&provider.url) {
-            return TestProviderResponse {
-                ok: false,
-                message: "Blokada VPN aktywna — interfejs sieciowy odłączony".to_string(),
-                latency_ms: 0,
-            };
-        }
-        self.inner
-            .search
-            .test_provider_with_bind(&provider, bound_ip)
-            .await
-    }
-
-    pub async fn search_torrents(&self, req: SearchQueryRequest) -> SearchResponse {
-        let cfg = self.inner.config.read().await.clone();
-        let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
-        if ks {
-            let has_non_loopback = self
-                .inner
-                .search
-                .get_providers()
-                .await
-                .into_iter()
-                .any(|p| p.enabled && !is_loopback_url(&p.url));
-            if has_non_loopback {
-                return SearchResponse {
-                    query: req.query.trim().to_string(),
-                    results: Vec::new(),
-                    errors: vec![SearchProviderError {
-                        provider_id: "killswitch".to_string(),
-                        provider_name: "Kill-Switch VPN".to_string(),
-                        error: "Blokada VPN aktywna — ruch zewnętrzny wstrzymany".to_string(),
-                    }],
-                    elapsed_ms: 0,
-                };
-            }
-        }
-        self.inner.search.search_with_bind(req, bound_ip).await
-    }
-
-    pub async fn detect_local_indexers(&self) -> Vec<DetectedIndexer> {
-        self.inner.search.detect_local_indexers().await
-    }
-
-    pub async fn import_search_providers(
-        &self,
-        req: ImportProvidersRequest,
-    ) -> Result<ImportProvidersResponse, EngineError> {
-        let json_str = if !req.json_text.trim().is_empty() {
-            req.json_text
-        } else if !req.path.trim().is_empty() {
-            tokio::fs::read_to_string(req.path.trim()).await?
-        } else {
-            return Err(EngineError::InvalidRequest(
-                "podaj ścieżkę pliku JSON lub treść źródeł".into(),
-            ));
-        };
-        let (imported, providers) = self
-            .inner
-            .search
-            .import_providers_from_json(&json_str)
-            .await
-            .map_err(EngineError::InvalidRequest)?;
-        Ok(ImportProvidersResponse {
-            imported,
-            providers,
-        })
-    }
-
-    pub async fn export_search_providers(&self, path_str: &str) -> Result<usize, EngineError> {
-        let p = PathBuf::from(path_str.trim());
-        self.inner
-            .search
-            .export_providers_to_path(&p)
-            .await
-            .map_err(EngineError::InvalidRequest)
-    }
-
     pub async fn process_incomplete_moves(&self) -> usize {
         let candidates: Vec<(String, String)> = {
             let persisted = self.inner.persisted.read().await;
             persisted
                 .iter()
-                .filter(|p| !p.final_download_dir.trim().is_empty() && p.final_download_dir != p.download_dir)
+                .filter(|p| {
+                    !p.final_download_dir.trim().is_empty()
+                        && p.final_download_dir != p.download_dir
+                })
                 .map(|p| (p.info_hash_hex.clone(), p.final_download_dir.clone()))
                 .collect()
         };
@@ -1938,7 +1711,11 @@ impl TorrentEngine {
     pub async fn execute_power_action(&self, action: &str) -> Result<(), EngineError> {
         match action.trim().to_ascii_lowercase().as_str() {
             "sleep" => {
-                crate::logs::push_log("INFO", "system", "Wykonywanie uśpienia systemu po zakończeniu pobierań.");
+                crate::logs::push_log(
+                    "INFO",
+                    "system",
+                    "Wykonywanie uśpienia systemu po zakończeniu pobierań.",
+                );
                 #[cfg(target_os = "windows")]
                 {
                     let _ = std::process::Command::new("rundll32.exe")
@@ -1948,7 +1725,11 @@ impl TorrentEngine {
                 Ok(())
             }
             "shutdown" => {
-                crate::logs::push_log("INFO", "system", "Wykonywanie wyłączenia systemu po zakończeniu pobierań.");
+                crate::logs::push_log(
+                    "INFO",
+                    "system",
+                    "Wykonywanie wyłączenia systemu po zakończeniu pobierań.",
+                );
                 #[cfg(target_os = "windows")]
                 {
                     let _ = std::process::Command::new("shutdown")
@@ -2042,8 +1823,10 @@ impl TorrentEngine {
             .write()
             .await
             .retain(|x| x.info_hash_hex != norm_hex);
-        let _ = tokio::fs::remove_file(self.inner.torrents_dir.join(format!("{norm_hex}.torrent"))).await;
-        let _ = tokio::fs::remove_file(self.inner.torrents_dir.join(format!("{norm_hex}.info"))).await;
+        let _ = tokio::fs::remove_file(self.inner.torrents_dir.join(format!("{norm_hex}.torrent")))
+            .await;
+        let _ =
+            tokio::fs::remove_file(self.inner.torrents_dir.join(format!("{norm_hex}.info"))).await;
         self.save_persisted_sessions().await;
         if let Some(handle) = removed {
             handle.send(SessionCommand::Stop { delete_files }).await;
@@ -2075,7 +1858,11 @@ impl TorrentEngine {
         Ok(())
     }
 
-    pub async fn inject_peers(&self, id_hex: &str, peers: Vec<SocketAddr>) -> Result<(), EngineError> {
+    pub async fn inject_peers(
+        &self,
+        id_hex: &str,
+        peers: Vec<SocketAddr>,
+    ) -> Result<(), EngineError> {
         let handle = self.find_handle(id_hex).await?;
         handle
             .send(SessionCommand::InjectPeers {
@@ -2104,16 +1891,8 @@ impl TorrentEngine {
         };
         let nat_status = self.inner.nat.status_text().await;
         let blocked_ips_count = self.inner.ip_filter.read().await.rule_count();
-        let banned_peers_count = self
-            .inner
-            .banned_ips
-            .read()
-            .map(|b| b.len())
-            .unwrap_or(0);
-        let killswitch_active = self
-            .inner
-            .killswitch_active
-            .load(AtomicOrdering::Relaxed);
+        let banned_peers_count = self.inner.banned_ips.read().map(|b| b.len()).unwrap_or(0);
+        let killswitch_active = self.inner.killswitch_active.load(AtomicOrdering::Relaxed);
         let bound_interface_ip = self
             .inner
             .bound_ip_cache
@@ -2147,6 +1926,11 @@ impl TorrentEngine {
     }
 
     pub async fn shutdown(&self) {
+        self.inner.stopped.store(true, AtomicOrdering::Release);
+        if let Some(task) = self.inner.accept_task.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
         if let Some(stop) = self.inner.net_stop.lock().await.take() {
             stop.notify_waiters();
         }
@@ -2190,7 +1974,11 @@ impl TorrentEngine {
             .ok_or_else(|| EngineError::NotFound(id_hex.to_string()))
     }
 
-    fn spawn_inbound_accept_loop(&self, listener: TcpListener, stop: Arc<Notify>) {
+    fn spawn_inbound_accept_loop(
+        &self,
+        listener: TcpListener,
+        stop: Arc<Notify>,
+    ) -> tokio::task::JoinHandle<()> {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             loop {
@@ -2227,9 +2015,11 @@ impl TorrentEngine {
                     let known_hashes: Vec<[u8; 20]> =
                         inner_conn.sessions.read().await.keys().copied().collect();
 
-                    let Ok(Ok((mut peer_stream, mse_hash))) =
-                        timeout(Duration::from_secs(5), accept_plain_or_mse(stream, &known_hashes))
-                            .await
+                    let Ok(Ok((mut peer_stream, mse_hash))) = timeout(
+                        Duration::from_secs(5),
+                        accept_plain_or_mse(stream, &known_hashes),
+                    )
+                    .await
                     else {
                         return;
                     };
@@ -2273,7 +2063,7 @@ impl TorrentEngine {
                     }
                 });
             }
-        });
+        })
     }
 
     fn spawn_telemetry_broadcaster(&self) {
@@ -2284,6 +2074,9 @@ impl TorrentEngine {
             let mut ticks: u64 = 0;
             loop {
                 interval.tick().await;
+                if engine.inner.stopped.load(AtomicOrdering::Acquire) {
+                    break;
+                }
                 ticks = ticks.wrapping_add(1);
                 {
                     let cfg = engine.inner.config.read().await;
@@ -2307,73 +2100,71 @@ impl TorrentEngine {
     fn spawn_background_maintenance(&self) {
         let engine = self.clone();
         tokio::spawn(async move {
-            let mut tick_1s = tokio::time::interval(Duration::from_secs(1));
-            let mut tick_rss = tokio::time::interval(Duration::from_secs(300));
-            tick_rss.tick().await;
+            let mut tick_1s = tokio::time::interval(Duration::from_millis(200));
             loop {
-                tokio::select! {
-                    _ = tick_1s.tick() => {
-                        engine.process_incomplete_moves().await;
-                        let cfg = engine.inner.config.read().await.clone();
-                        let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
-                        let prev_ks = engine
-                            .inner
-                            .killswitch_active
-                            .swap(ks, std::sync::atomic::Ordering::Relaxed);
-                        let prev_ip = engine
-                            .inner
-                            .bound_ip_cache
-                            .read()
-                            .ok()
-                            .and_then(|g| *g);
-                        if prev_ks != ks || prev_ip != bound_ip {
-                            if let Ok(mut g) = engine.inner.bound_ip_cache.write() {
-                                *g = bound_ip;
-                            }
-                            if let Err(e) = engine
-                                .bind_network_listeners(&cfg, bound_ip, ks, true)
-                                .await
-                            {
-                                crate::logs::push_log(
-                                    "WARN",
-                                    "vpn",
-                                    format!("Nie udało się przebindować gniazd po zmianie interfejsu: {e}"),
-                                );
-                            }
-                            if ks && !prev_ks {
-                                crate::logs::push_log(
-                                    "WARN",
-                                    "vpn",
-                                    format!("Aktywowano blokadę ruchu (Kill-Switch): interfejs „{}” rozłączony", cfg.bind_interface),
-                                );
-                            } else if !ks && prev_ks {
-                                crate::logs::push_log(
-                                    "INFO",
-                                    "vpn",
-                                    format!("Interfejs „{}” przywrócony — odblokowano ruch", cfg.bind_interface),
-                                );
-                            }
-                            let handles: Vec<TorrentHandle> =
-                                engine.inner.sessions.read().await.values().cloned().collect();
-                            for h in handles {
-                                h.send(SessionCommand::SetKillSwitch {
-                                    active: ks,
-                                    bound_ip,
-                                })
-                                .await;
-                            }
+                tick_1s.tick().await;
+                if engine.inner.stopped.load(AtomicOrdering::Acquire) {
+                    break;
+                }
+                let cfg = engine.inner.config.read().await.clone();
+                let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
+                let prev_ks = engine
+                    .inner
+                    .killswitch_active
+                    .swap(ks, std::sync::atomic::Ordering::Relaxed);
+                let prev_ip = engine.inner.bound_ip_cache.read().ok().and_then(|g| *g);
+                if prev_ks != ks || prev_ip != bound_ip {
+                    if ks || prev_ip != bound_ip {
+                        for h in engine.inner.sessions.read().await.values() {
+                            h.cancel_network();
                         }
                     }
-                    _ = tick_rss.tick() => {
-                        let has_feeds = !engine.inner.rss.get_state().await.feeds.is_empty();
-                        if has_feeds
-                            && !engine
-                                .inner
-                                .killswitch_active
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            engine.refresh_rss().await;
-                        }
+                    if let Ok(mut g) = engine.inner.bound_ip_cache.write() {
+                        *g = bound_ip;
+                    }
+                    if let Err(e) = engine
+                        .bind_network_listeners(&cfg, bound_ip, ks, true)
+                        .await
+                    {
+                        crate::logs::push_log(
+                            "WARN",
+                            "vpn",
+                            format!("Nie udało się przebindować gniazd po zmianie interfejsu: {e}"),
+                        );
+                    }
+                    if ks && !prev_ks {
+                        crate::logs::push_log(
+                            "WARN",
+                            "vpn",
+                            format!(
+                                "Aktywowano blokadę ruchu (Kill-Switch): interfejs „{}” rozłączony",
+                                cfg.bind_interface
+                            ),
+                        );
+                    } else if !ks && prev_ks {
+                        crate::logs::push_log(
+                            "INFO",
+                            "vpn",
+                            format!(
+                                "Interfejs „{}” przywrócony — odblokowano ruch",
+                                cfg.bind_interface
+                            ),
+                        );
+                    }
+                    let handles: Vec<TorrentHandle> = engine
+                        .inner
+                        .sessions
+                        .read()
+                        .await
+                        .values()
+                        .cloned()
+                        .collect();
+                    for h in handles {
+                        h.send(SessionCommand::SetKillSwitch {
+                            active: ks,
+                            bound_ip,
+                        })
+                        .await;
                     }
                 }
             }
@@ -2404,7 +2195,22 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
 }
 
 fn effective_limits(cfg: &EngineConfig) -> (u64, u64) {
-    if cfg.scheduler_enabled && is_hour_in_window(local_hour_24(), cfg.scheduler_start_hour, cfg.scheduler_end_hour) {
+    let (dl, ul) = scheduled_limits(cfg);
+    if cfg.gaming_mode && maintenance::fullscreen() {
+        let cap = |v: u64, l| if v == 0 { l } else { v.min(l) };
+        (cap(dl, 2048), cap(ul, 128))
+    } else {
+        (dl, ul)
+    }
+}
+fn scheduled_limits(cfg: &EngineConfig) -> (u64, u64) {
+    if cfg.scheduler_enabled
+        && is_hour_in_window(
+            local_hour_24(),
+            cfg.scheduler_start_hour,
+            cfg.scheduler_end_hour,
+        )
+    {
         (cfg.scheduler_dl_kbps, cfg.scheduler_ul_kbps)
     } else {
         (cfg.max_download_kbps, cfg.max_upload_kbps)
@@ -2477,10 +2283,7 @@ fn parse_id_hex(id_hex: &str) -> Result<[u8; 20], EngineError> {
 }
 
 fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.is_empty() || !clean.len().is_multiple_of(4) {
         return None;
     }
@@ -2519,764 +2322,7 @@ fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::env;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
-    use tt_proto::BitField;
-
-    #[test]
-    fn test_adaptive_pipelining_scales_up_and_backs_off() {
-        let mut pipe = AdaptivePipeline::new();
-        assert!(pipe.limit() >= MIN_PIPELINE_DEPTH);
-        for _ in 0..80 {
-            pipe.on_block_received(16_384, Duration::from_millis(12));
-        }
-        assert!(pipe.limit() >= 24);
-        pipe.on_snub_or_choke();
-        assert_eq!(pipe.limit(), MIN_PIPELINE_DEPTH);
-    }
-
-    #[test]
-    fn test_ip_filter_cidr_and_p2p_ranges() {
-        let rules = "
-# Comment ignored
-192.168.100.0/24
-BadPeerRange:10.20.0.1-10.20.0.50
-203.0.113.7
-";
-        let filter = IpFilter::parse(rules);
-        assert!(filter.is_blocked(IpAddr::V4(Ipv4Addr::new(192, 168, 100, 42))));
-        assert!(!filter.is_blocked(IpAddr::V4(Ipv4Addr::new(192, 168, 101, 1))));
-        assert!(filter.is_blocked(IpAddr::V4(Ipv4Addr::new(10, 20, 0, 25))));
-        assert!(filter.is_blocked(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))));
-    }
-
-    #[test]
-    fn test_selective_files_and_sequential_streaming_order() {
-        let torrent_raw = TorrentMeta::build_torrent_bytes(
-            "stream_bundle",
-            16_384,
-            &[
-                (&["01_sample.mp4"], &[0x11u8; 40_000]),
-                (&["02_unwanted.bin"], &[0x22u8; 32_768]),
-            ],
-            &[],
-            &[],
-        );
-        let meta = Arc::new(TorrentMeta::from_torrent_bytes(&torrent_raw).unwrap());
-        let bf_all = BitField::new_full(meta.num_pieces());
-
-        // Select ONLY file 0 (pieces 0, 1, 2) and enable sequential mode
-        let mut picker = PiecePicker::new(
-            Arc::clone(&meta),
-            BitField::new_empty(meta.num_pieces()),
-            Some(&[0]),
-            true,
-        );
-        picker.add_peer_bitfield(&bf_all);
-
-        let reqs = picker.pick_blocks(1, &bf_all, 10);
-        // Must pick pieces 0, 1, 2 sequentially and NEVER pick piece 3/4 belonging only to file 1
-        assert!(!reqs.is_empty());
-        assert_eq!(reqs[0].piece, 0);
-        assert!(reqs.iter().all(|r| r.piece <= 2));
-        assert_eq!(picker.wanted_total_bytes(), 40_000);
-    }
-
-    #[test]
-    fn test_rarest_first_and_fast_endgame_cancels() {
-        let torrent_raw = TorrentMeta::build_torrent_bytes(
-            "picker_demo.bin",
-            32_768,
-            &[(&[], &[0x5Au8; 98_304])],
-            &[],
-            &[],
-        );
-        let meta = Arc::new(TorrentMeta::from_torrent_bytes(&torrent_raw).unwrap());
-        let mut picker = PiecePicker::new(Arc::clone(&meta), BitField::new_empty(3), None, false);
-
-        let bf_all = BitField::new_full(3);
-        let mut bf_p2 = BitField::new_empty(3);
-        bf_p2.set(0, true);
-        bf_p2.set(2, true);
-
-        picker.add_peer_bitfield(&bf_all);
-        picker.add_peer_bitfield(&bf_p2);
-
-        let reqs_p1 = picker.pick_blocks(1, &bf_all, 2);
-        assert_eq!(reqs_p1.len(), 2);
-        assert_eq!(reqs_p1[0].piece, 1);
-
-        picker.complete_verification(1, true);
-        picker.complete_verification(2, true);
-        assert!(picker.is_endgame());
-
-        let eg_p1 = picker.pick_blocks(1, &bf_all, 2);
-        let eg_p2 = picker.pick_blocks(2, &bf_p2, 2);
-        assert_eq!(eg_p1[0].piece, 0);
-        assert_eq!(eg_p2[0].piece, 0);
-
-        let outcome = picker.receive_block(1, 0, 0, &[0x5Au8; 16_384]);
-        assert_eq!(outcome.cancel_peers.len(), 1);
-        assert_eq!(outcome.cancel_peers[0].0, 2);
-        assert_eq!(outcome.cancel_peers[0].1.piece, 0);
-        assert_eq!(outcome.cancel_peers[0].1.begin, 0);
-    }
-
-    #[tokio::test]
-    async fn test_end_to_end_loopback_swarm_and_magnet_ut_metadata() {
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base_tmp = env::temp_dir().join(format!("tt_e2e_{uniq}"));
-        let seed_dir = base_tmp.join("seed_data");
-        let leech_dir = base_tmp.join("leech_data");
-        let magnet_dir = base_tmp.join("magnet_data");
-
-        let file1: Vec<u8> = (0..45_000u32).map(|i| (i % 251) as u8).collect();
-        let file2: Vec<u8> = (0..38_000u32).map(|i| ((i * 7) % 253) as u8).collect();
-        let torrent_bytes = TorrentMeta::build_torrent_bytes(
-            "turbotorrent_suite",
-            16_384,
-            &[
-                (&["alpha", "data1.bin"], &file1),
-                (&["beta", "data2.bin"], &file2),
-            ],
-            &[],
-            &[],
-        );
-        let meta = TorrentMeta::from_torrent_bytes(&torrent_bytes).unwrap();
-
-        let seed_f1 = seed_dir.join("turbotorrent_suite").join("alpha").join("data1.bin");
-        let seed_f2 = seed_dir.join("turbotorrent_suite").join("beta").join("data2.bin");
-        std::fs::create_dir_all(seed_f1.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(seed_f2.parent().unwrap()).unwrap();
-        std::fs::write(&seed_f1, &file1).unwrap();
-        std::fs::write(&seed_f2, &file2).unwrap();
-
-        let seeder_engine = TorrentEngine::start(Some(base_tmp.join("cfg_seed")))
-            .await
-            .unwrap();
-        let seed_handle = seeder_engine
-            .add_torrent_bytes(&torrent_bytes, seed_dir.clone())
-            .await
-            .unwrap();
-        assert_eq!(seed_handle.summary().state, TorrentState::Seeding);
-        let seeder_addr = SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::LOCALHOST,
-            seeder_engine.listen_port(),
-        ));
-
-        let leech_engine = TorrentEngine::start(Some(base_tmp.join("cfg_leech")))
-            .await
-            .unwrap();
-        let leech_handle = leech_engine
-            .add_torrent_bytes(&torrent_bytes, leech_dir.clone())
-            .await
-            .unwrap();
-        leech_engine
-            .inject_peers(&leech_handle.id, vec![seeder_addr])
-            .await
-            .unwrap();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
-        loop {
-            let sum = leech_handle.summary();
-            if sum.state == TorrentState::Seeding {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "Leecher #1 timed out at progress {:.2}%",
-                sum.progress * 100.0
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        let got_f1 =
-            std::fs::read(leech_dir.join("turbotorrent_suite").join("alpha").join("data1.bin"))
-                .unwrap();
-        let got_f2 =
-            std::fs::read(leech_dir.join("turbotorrent_suite").join("beta").join("data2.bin"))
-                .unwrap();
-        assert_eq!(got_f1, file1);
-        assert_eq!(got_f2, file2);
-
-        let magnet_engine = TorrentEngine::start(Some(base_tmp.join("cfg_magnet")))
-            .await
-            .unwrap();
-        let magnet_uri = format!(
-            "magnet:?xt=urn:btih:{}&dn=turbotorrent_suite&x.pe={}",
-            meta.info_hash_hex(),
-            seeder_addr
-        );
-        let mag_summary = magnet_engine
-            .add_torrent(AddTorrentRequest {
-                magnet_uri: Some(magnet_uri),
-                download_dir: Some(magnet_dir.to_string_lossy().into_owned()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(12);
-        loop {
-            let list = magnet_engine.list_torrents().await;
-            let cur = list.iter().find(|t| t.id == mag_summary.id).unwrap();
-            if cur.state == TorrentState::Seeding {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline2,
-                "Magnet leecher timed out in state {:?} at {:.2}%",
-                cur.state,
-                cur.progress * 100.0
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        let mag_f1 =
-            std::fs::read(magnet_dir.join("turbotorrent_suite").join("alpha").join("data1.bin"))
-                .unwrap();
-        assert_eq!(mag_f1, file1);
-
-        seeder_engine.shutdown().await;
-        leech_engine.shutdown().await;
-        magnet_engine.shutdown().await;
-        let _ = std::fs::remove_dir_all(&base_tmp);
-    }
-
-    #[tokio::test]
-    async fn test_session_persistence_and_restore_across_engine_restart() {
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base_tmp = env::temp_dir().join(format!("tt_persist_{uniq}"));
-        let cfg_dir = base_tmp.join("cfg");
-        let dl_dir = base_tmp.join("downloads");
-        std::fs::create_dir_all(&dl_dir).unwrap();
-
-        let torrent_bytes = TorrentMeta::build_torrent_bytes(
-            "persist_item",
-            16_384,
-            &[(&[], &[0x33u8; 32_768])],
-            &[],
-            &[],
-        );
-        let t_path = base_tmp.join("persist_item.torrent");
-        std::fs::write(&t_path, &torrent_bytes).unwrap();
-
-        let engine1 = TorrentEngine::start(Some(cfg_dir.clone())).await.unwrap();
-        let added = engine1
-            .add_torrent(AddTorrentRequest {
-                torrent_path: Some(t_path.to_string_lossy().into_owned()),
-                download_dir: Some(dl_dir.to_string_lossy().into_owned()),
-                sequential: true,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        engine1.pause_torrent(&added.id).await.unwrap();
-        assert_eq!(engine1.list_torrents().await.len(), 1);
-        engine1.shutdown().await;
-
-        let engine2 = TorrentEngine::start(Some(cfg_dir)).await.unwrap();
-        let restored = engine2.list_torrents().await;
-        assert_eq!(restored.len(), 1);
-        assert_eq!(restored[0].id, added.id);
-        assert_eq!(restored[0].state, TorrentState::Paused);
-        assert!(restored[0].sequential);
-        engine2.shutdown().await;
-        let _ = std::fs::remove_dir_all(&base_tmp);
-    }
-
-    #[test]
-    fn test_file_priorities_0_1_7_in_picker() {
-        let torrent_raw = TorrentMeta::build_torrent_bytes(
-            "prio_bundle",
-            16_384,
-            &[
-                (&["skip.bin"], &[0x00u8; 32_768]),   // pieces 0, 1 -> priority 0 (skip)
-                (&["norm.bin"], &[0x11u8; 32_768]),   // pieces 2, 3 -> priority 1 (normal)
-                (&["high.bin"], &[0x77u8; 32_768]),   // pieces 4, 5 -> priority 7 (high)
-            ],
-            &[],
-            &[],
-        );
-        let meta = Arc::new(TorrentMeta::from_torrent_bytes(&torrent_raw).unwrap());
-        let mut picker = PiecePicker::new_with_priorities(
-            Arc::clone(&meta),
-            BitField::new_empty(meta.num_pieces()),
-            None,
-            Some(&[0, 1, 7]),
-            false,
-        );
-        let bf_all = BitField::new_full(meta.num_pieces());
-        picker.add_peer_bitfield(&bf_all);
-
-        let reqs = picker.pick_blocks(1, &bf_all, 10);
-        assert!(!reqs.is_empty());
-        // Must pick high-priority file 2 pieces (4, 5) first!
-        assert!(reqs[0].piece == 4 || reqs[0].piece == 5);
-        // Must NEVER pick skipped file 0 pieces (0, 1)
-        assert!(reqs.iter().all(|r| r.piece >= 2));
-        assert_eq!(picker.wanted_total_bytes(), 65_536);
-    }
-
-    #[tokio::test]
-    async fn test_bad_peer_ban_after_two_hash_failures_and_self_filter() {
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base_tmp = env::temp_dir().join(format!("tt_ban_test_{uniq}"));
-        let dl_dir = base_tmp.join("dl");
-        std::fs::create_dir_all(&dl_dir).unwrap();
-
-        let torrent_bytes = TorrentMeta::build_torrent_bytes(
-            "ban_target.bin",
-            16_384,
-            &[(&[], &[0x12u8; 32_768])],
-            &[],
-            &[],
-        );
-        let meta = TorrentMeta::from_torrent_bytes(&torrent_bytes).unwrap();
-        let ih = meta.info_hash;
-
-        // Spin up a rogue peer that always serves garbage data for every requested block
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let rogue_addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            use futures::{SinkExt, StreamExt};
-            use tokio::io::AsyncWriteExt;
-            use tokio_util::codec::Framed;
-            use tt_proto::{Handshake, PeerCodec, PeerMessage};
-
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let mut rx_hs = [0u8; HANDSHAKE_LEN];
-                if sock.read_exact(&mut rx_hs).await.is_err() {
-                    continue;
-                }
-                let mut rogue_pid = *b"-XX0001-999999999999";
-                rogue_pid[19] ^= 1;
-                let _ = sock.write_all(&Handshake::new(ih, rogue_pid).to_bytes()).await;
-                let mut framed = Framed::new(sock, PeerCodec);
-                let _ = framed.send(PeerMessage::HaveAll).await;
-                let _ = framed.send(PeerMessage::Unchoke).await;
-                while let Some(Ok(msg)) = framed.next().await {
-                    if let PeerMessage::Request { index, begin, length } = msg {
-                        let corrupt = bytes::Bytes::from(vec![0xFFu8; length as usize]);
-                        if framed
-                            .send(PeerMessage::Piece {
-                                index,
-                                begin,
-                                block: corrupt,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        let engine = TorrentEngine::start(Some(base_tmp.join("cfg"))).await.unwrap();
-        let h = engine.add_torrent_bytes(&torrent_bytes, dl_dir).await.unwrap();
-        engine.inject_peers(&h.id, vec![rogue_addr]).await.unwrap();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        loop {
-            let snap = engine.build_ws_snapshot().await;
-            if snap.banned_peers_count >= 1 {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "Expected rogue peer IP to be banned after 2 hash failures"
-            );
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-        engine.shutdown().await;
-        let _ = std::fs::remove_dir_all(&base_tmp);
-    }
-
-    #[tokio::test]
-    async fn test_queue_limits_and_reordering() {
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base_tmp = env::temp_dir().join(format!("tt_queue_{uniq}"));
-        let dl_dir = base_tmp.join("dl");
-        std::fs::create_dir_all(&dl_dir).unwrap();
-
-        let engine = TorrentEngine::start(Some(base_tmp.join("cfg"))).await.unwrap();
-        let mut cfg = engine.get_config().await;
-        cfg.max_active_downloads = 1;
-        cfg.enable_public_trackers = false;
-        cfg.enable_dht = false;
-        engine.update_config(cfg).await.unwrap();
-
-        let t1 = TorrentMeta::build_torrent_bytes("q_first", 16_384, &[(&[], &[1u8; 32_768])], &[], &[]);
-        let t2 = TorrentMeta::build_torrent_bytes("q_second", 16_384, &[(&[], &[2u8; 32_768])], &[], &[]);
-        let p1 = base_tmp.join("t1.torrent");
-        let p2 = base_tmp.join("t2.torrent");
-        std::fs::write(&p1, &t1).unwrap();
-        std::fs::write(&p2, &t2).unwrap();
-
-        let s1 = engine
-            .add_torrent(AddTorrentRequest {
-                torrent_path: Some(p1.to_string_lossy().into_owned()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let s2 = engine
-            .add_torrent(AddTorrentRequest {
-                torrent_path: Some(p2.to_string_lossy().into_owned()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let list = engine.list_torrents().await;
-        assert_eq!(list[0].id, s1.id);
-        assert_eq!(list[0].state, TorrentState::Downloading);
-        assert_eq!(list[1].id, s2.id);
-        assert_eq!(list[1].state, TorrentState::Queued);
-
-        // Move s2 up -> s2 becomes Downloading and s1 becomes Queued!
-        let reordered = engine.move_in_queue(&s2.id, "up").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let after = engine.list_torrents().await;
-        assert_eq!(reordered[0].id, s2.id);
-        assert_eq!(after[0].state, TorrentState::Downloading);
-        assert_eq!(after[1].state, TorrentState::Queued);
-
-        engine.shutdown().await;
-        let _ = std::fs::remove_dir_all(&base_tmp);
-    }
-
-    #[tokio::test]
-    async fn test_force_recheck_and_move_storage() {
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base_tmp = env::temp_dir().join(format!("tt_recheck_move_{uniq}"));
-        let dir_a = base_tmp.join("dir_a");
-        let dir_b = base_tmp.join("dir_b");
-        std::fs::create_dir_all(&dir_a).unwrap();
-
-        let payload = vec![0x66u8; 32_768];
-        let torrent_bytes = TorrentMeta::build_torrent_bytes(
-            "movable.bin",
-            16_384,
-            &[(&[], &payload)],
-            &[],
-            &[],
-        );
-        std::fs::write(dir_a.join("movable.bin"), &payload).unwrap();
-
-        let engine = TorrentEngine::start(Some(base_tmp.join("cfg"))).await.unwrap();
-        let handle = engine
-            .add_torrent_bytes(&torrent_bytes, dir_a.clone())
-            .await
-            .unwrap();
-        assert_eq!(handle.summary().state, TorrentState::Seeding);
-
-        // Corrupt the file on disk and trigger Force Recheck -> must drop back to Downloading at 0%
-        std::fs::write(dir_a.join("movable.bin"), vec![0x99u8; 32_768]).unwrap();
-        engine.force_recheck(&handle.id).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        let det_bad = engine.get_details(&handle.id).await.unwrap();
-        assert_eq!(det_bad.pieces_completed, 0);
-        assert_eq!(det_bad.summary.state, TorrentState::Downloading);
-
-        // Restore valid file, recheck -> 100% Seeding, then move storage to dir_b
-        std::fs::write(dir_a.join("movable.bin"), &payload).unwrap();
-        engine.force_recheck(&handle.id).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        let det_ok = engine.get_details(&handle.id).await.unwrap();
-        assert_eq!(det_ok.pieces_completed, 2);
-        assert_eq!(det_ok.summary.state, TorrentState::Seeding);
-
-        let moved_sum = engine
-            .move_torrent_storage(&handle.id, dir_b.to_string_lossy().into_owned())
-            .await
-            .unwrap();
-        assert_eq!(
-            PathBuf::from(&moved_sum.download_dir),
-            dir_b
-        );
-        assert_eq!(std::fs::read(dir_b.join("movable.bin")).unwrap(), payload);
-
-        engine.shutdown().await;
-        let _ = std::fs::remove_dir_all(&base_tmp);
-    }
-
-    #[tokio::test]
-    async fn test_parallel_search_aggregator_with_mock_http_server() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let search_path = env::temp_dir().join(format!("tt_search_{uniq}.json"));
-        let manager = SearchManager::load(search_path.clone());
-
-        // Start a mock HTTP server answering Torznab XML (plus one HTTP 500 error route)
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            for _ in 0..4 {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    if req.contains("/bad") {
-                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\nerror";
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    } else if req.contains("/json") {
-                        let body = r#"{"results":[{"title":"Arch Linux ISO (JSON)","magnet":"magnet:?xt=urn:btih:1111111111111111111111111111111111111111","size_bytes":950000000,"seeders":300,"leechers":12}]}"#;
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    } else {
-                        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
-  <channel>
-    <item>
-      <title>Arch Linux ISO (Torznab Low)</title>
-      <link>magnet:?xt=urn:btih:1111111111111111111111111111111111111111</link>
-      <torznab:attr name="seeders" value="40" />
-      <torznab:attr name="leechers" value="3" />
-      <torznab:attr name="size" value="950000000" />
-    </item>
-    <item>
-      <title>Fedora Workstation ISO</title>
-      <link>magnet:?xt=urn:btih:2222222222222222222222222222222222222222</link>
-      <torznab:attr name="seeders" value="120" />
-      <torznab:attr name="peers" value="140" />
-      <torznab:attr name="size" value="2100000000" />
-    </item>
-  </channel>
-</rss>"#;
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    }
-                });
-            }
-        });
-
-        manager
-            .update_providers(vec![
-                SearchProvider {
-                    id: "tz".into(),
-                    name: "Mock Torznab".into(),
-                    kind: SearchProviderKind::Torznab,
-                    url: format!("http://127.0.0.1:{port}/api"),
-                    api_key: "secret".into(),
-                    enabled: true,
-                    builtin: false,
-                },
-                SearchProvider {
-                    id: "js".into(),
-                    name: "Mock JSON".into(),
-                    kind: SearchProviderKind::Json,
-                    url: format!("http://127.0.0.1:{port}/json"),
-                    api_key: String::new(),
-                    enabled: true,
-                    builtin: false,
-                },
-                SearchProvider {
-                    id: "failing".into(),
-                    name: "Broken Provider".into(),
-                    kind: SearchProviderKind::Torznab,
-                    url: format!("http://127.0.0.1:{port}/bad"),
-                    api_key: String::new(),
-                    enabled: true,
-                    builtin: false,
-                },
-            ])
-            .await;
-
-        let resp = manager
-            .search(SearchQueryRequest {
-                query: "linux".into(),
-                sort_by: "seeders".into(),
-                ..Default::default()
-            })
-            .await;
-
-        assert_eq!(resp.errors.len(), 1);
-        assert_eq!(resp.errors[0].provider_id, "failing");
-        assert_eq!(resp.results.len(), 2);
-        // Arch duplicate kept highest seeders (300 > 40) and sorted first
-        assert_eq!(resp.results[0].seeders, 300);
-        assert_eq!(resp.results[0].title, "Arch Linux ISO (JSON)");
-        assert_eq!(resp.results[1].seeders, 120);
-        assert_eq!(resp.results[1].leechers, 20);
-
-        let _ = std::fs::remove_file(&search_path);
-    }
-
-    #[tokio::test]
-    async fn test_incomplete_dir_auto_move_on_completion() {
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base_tmp = env::temp_dir().join(format!("tt_inc_move_{uniq}"));
-        let seeder_dir = base_tmp.join("seed");
-        let inc_dir = base_tmp.join("incomplete");
-        let final_dir = base_tmp.join("complete");
-        std::fs::create_dir_all(&seeder_dir).unwrap();
-        std::fs::create_dir_all(&inc_dir).unwrap();
-        std::fs::create_dir_all(&final_dir).unwrap();
-
-        let payload = vec![0x42u8; 32_768];
-        let torrent_bytes = TorrentMeta::build_torrent_bytes(
-            "auto_moved.bin",
-            16_384,
-            &[(&[], &payload)],
-            &[],
-            &[],
-        );
-        std::fs::write(seeder_dir.join("auto_moved.bin"), &payload).unwrap();
-        let torrent_file = base_tmp.join("auto_moved.torrent");
-        std::fs::write(&torrent_file, &torrent_bytes).unwrap();
-
-        let seeder = TorrentEngine::start(Some(base_tmp.join("cfg_seed")))
-            .await
-            .unwrap();
-        let seeder_port = seeder.listen_port();
-        seeder
-            .add_torrent_bytes(&torrent_bytes, seeder_dir.clone())
-            .await
-            .unwrap();
-
-        let leecher = TorrentEngine::start(Some(base_tmp.join("cfg_leech")))
-            .await
-            .unwrap();
-        let mut cfg = leecher.get_config().await;
-        cfg.download_dir = final_dir.to_string_lossy().into_owned();
-        cfg.incomplete_dir = inc_dir.to_string_lossy().into_owned();
-        cfg.enable_dht = false;
-        cfg.enable_public_trackers = false;
-        leecher.update_config(cfg).await.unwrap();
-
-        let added = leecher
-            .add_torrent(AddTorrentRequest {
-                torrent_path: Some(torrent_file.to_string_lossy().into_owned()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(PathBuf::from(&added.download_dir), inc_dir);
-
-        let peer_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, seeder_port));
-        leecher
-            .inject_peers(&added.id, vec![peer_addr])
-            .await
-            .unwrap();
-
-        let mut finished = false;
-        for _ in 0..80 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let moved = leecher.process_incomplete_moves().await;
-            if moved > 0 || final_dir.join("auto_moved.bin").exists() {
-                finished = true;
-                break;
-            }
-        }
-        assert!(finished, "completed download was not moved from incomplete_dir to final_dir");
-        assert_eq!(
-            std::fs::read(final_dir.join("auto_moved.bin")).unwrap(),
-            payload
-        );
-        let det = leecher.get_details(&added.id).await.unwrap();
-        assert_eq!(PathBuf::from(&det.summary.download_dir), final_dir);
-
-        leecher.shutdown().await;
-        seeder.shutdown().await;
-        let _ = std::fs::remove_dir_all(&base_tmp);
-    }
-
-    #[tokio::test]
-    async fn test_live_port_rebind_and_vpn_killswitch() {
-        let base_tmp = std::env::temp_dir().join(format!(
-            "tt_rebind_test_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::create_dir_all(&base_tmp);
-
-        let eng = TorrentEngine::start(Some(base_tmp.clone())).await.unwrap();
-        let initial_port = eng.listen_port();
-        assert!(initial_port > 0);
-
-        // Pick an ephemeral free port to rebind to live via update_config
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let next_port = probe.local_addr().unwrap().port();
-        drop(probe);
-
-        let mut cfg = eng.get_config().await;
-        cfg.listen_port = next_port;
-        cfg.enable_dht = false;
-        cfg.write_cache_mb = 64;
-        let updated = eng.update_config(cfg).await.unwrap();
-        assert_eq!(updated.listen_port, next_port);
-        assert_eq!(eng.listen_port(), next_port);
-        assert_eq!(updated.write_cache_mb, 64);
-
-        // Binding a missing interface must engage killswitch and drop bound IP
-        let mut ks_cfg = updated.clone();
-        ks_cfg.bind_interface = "nonexistent-vpn-if-9999".to_string();
-        let _ = eng.update_config(ks_cfg).await.unwrap();
-        let snap = eng.build_ws_snapshot().await;
-        assert!(snap.killswitch_active);
-        assert!(snap.bound_interface_ip.is_none());
-
-        eng.shutdown().await;
-        let _ = std::fs::remove_dir_all(&base_tmp);
-    }
-
-    #[tokio::test]
-    async fn test_token_bucket_bandwidth_pacing() {
-        let limiter = SharedBandwidthLimiter::new(100, 100); // 100 KiB/s
-        let t0 = std::time::Instant::now();
-        // First 25 KiB bursts within 250ms bucket credit, next 40 KiB paces past ~390ms total minus 250ms credit -> >= 120ms
-        limiter.consume_dl(25_600).await;
-        limiter.consume_dl(40_960).await;
-        let elapsed = t0.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(120),
-            "expected monotonic pacing >= 120ms, got {:?}",
-            elapsed
-        );
-    }
-}
-
+mod tests;
 pub fn is_allowed_update_download_url(url: &str) -> bool {
     url.starts_with("https://github.com/")
         || url.starts_with("https://objects.githubusercontent.com/")
@@ -3314,20 +2360,6 @@ fn pick_release_assets(
     (asset_name, asset_url, asset_size, sha256_url)
 }
 
-fn sanitize_update_version(v: &str) -> String {
-    let s: String = v
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-        .collect();
-    if s.is_empty() {
-        "latest".to_string()
-    } else {
-        s
-    }
-}
-
 pub fn verify_pe_magic(path: &std::path::Path) -> Result<(), String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)
@@ -3361,6 +2393,7 @@ pub fn parse_sha256_sum(sums_text: &str, file_name: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn parse_certutil_sha256(stdout: &str) -> Option<String> {
     for line in stdout.lines() {
         let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
@@ -3369,41 +2402,6 @@ fn parse_certutil_sha256(stdout: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn compute_file_sha256(path: &std::path::Path) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let out = std::process::Command::new("certutil.exe")
-            .arg("-hashfile")
-            .arg(path)
-            .arg("SHA256")
-            .creation_flags(0x0800_0000)
-            .output()
-            .map_err(|e| format!("Nie udało się uruchomić weryfikacji SHA-256 ({e})."))?;
-        if !out.status.success() {
-            return Err("Weryfikacja SHA-256 zakończyła się błędem.".into());
-        }
-        parse_certutil_sha256(&String::from_utf8_lossy(&out.stdout))
-            .ok_or_else(|| "Nie udało się odczytać sumy SHA-256 pobranego pliku.".into())
-    }
-    #[cfg(not(windows))]
-    {
-        let out = std::process::Command::new("sha256sum")
-            .arg(path)
-            .output()
-            .map_err(|e| format!("Nie udało się uruchomić sha256sum ({e})."))?;
-        if !out.status.success() {
-            return Err("Weryfikacja SHA-256 zakończyła się błędem.".into());
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .next()
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|h| h.to_ascii_lowercase())
-            .ok_or_else(|| "Nie udało się odczytać sumy SHA-256 pobranego pliku.".into())
-    }
 }
 
 #[cfg(test)]

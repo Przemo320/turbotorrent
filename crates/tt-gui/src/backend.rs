@@ -5,16 +5,17 @@ use std::time::Duration;
 use tokio::sync::mpsc as tmpsc;
 use tt_engine::{
     list_network_interfaces, AddRssFeedRequest, AddRssRuleRequest, AddTorrentRequest,
-    BulkTorrentRequest, CategoryConfig, CreateTorrentRequest,
-    DetectedIndexer, EngineConfig, ImportProvidersRequest, NetworkInterfaceInfo,
-    PortCheckRequest, PortCheckResponse, RssState, SearchProvider, SearchQueryRequest,
-    SearchResponse, TestProviderResponse, TorrentDetails, TorrentEngine, TorrentPreview,
-    UpdateCheckRequest, UpdateCheckResponse, UpdateTorrentOptions, WsSnapshot,
+    BulkTorrentRequest, CategoryConfig, CreateTorrentRequest, DetectedIndexer, EngineConfig,
+    ImportProvidersRequest, NetworkInterfaceInfo, PortCheckRequest, PortCheckResponse, RssState,
+    SearchProvider, SearchQueryRequest, SearchResponse, TestProviderResponse, TorrentDetails,
+    TorrentEngine, TorrentPreview, UpdateCheckRequest, UpdateCheckResponse, UpdateTorrentOptions,
+    WsSnapshot,
 };
 
 pub enum Cmd {
+    Play(String),
     AddTorrent(AddTorrentRequest),
-    PreviewTorrent(AddTorrentRequest),
+    PreviewTorrent(u64, AddTorrentRequest),
     CreateTorrent(CreateTorrentRequest),
     Pause(String),
     Resume(String),
@@ -83,8 +84,8 @@ pub enum Evt {
     StartupError(String),
     Snapshot(Box<WsSnapshot>),
     Details(Box<TorrentDetails>),
-    Preview(Box<TorrentPreview>),
-    PreviewError(String),
+    Preview(u64, Box<TorrentPreview>),
+    PreviewError(u64, String),
     Created,
     Config(Box<EngineConfig>),
     Categories(Vec<CategoryConfig>),
@@ -145,7 +146,12 @@ impl EngineBridge {
                         }
                     };
 
-                    let ready = ReadyPayload {
+                    if let Ok(token)=std::env::var("TT_AUTH_TOKEN"){
+ if token.trim().len()>=24{
+ if let Err(e)=tt_daemon::start_panel(engine.clone(),17891,token.trim().to_owned()).await{send(Evt::Toast(format!("WebUI: {e}"),true));}
+ }else{send(Evt::Toast("WebUI: minimum 24 znaki tokenu".into(),true));}
+ }
+ let ready = ReadyPayload {
                         listen_port: engine.listen_port(),
                         config: engine.get_config().await,
                         categories: engine.get_categories().await,
@@ -195,6 +201,7 @@ impl EngineBridge {
                                     break;
                                 }
                                 match cmd {
+ Cmd::Play(id)=>match tt_daemon::play(engine.clone(),id).await{Ok(m)=>send(Evt::Toast(m,false)),Err(e)=>send(Evt::Toast(e,true))},
                                     Cmd::SetSelectedDetails(id) => {
                                         selected_id = id.clone();
                                         if let Some(id) = id {
@@ -210,9 +217,9 @@ impl EngineBridge {
                                         }
                                         Err(e) => send(Evt::Toast(format!("Błąd dodawania: {e}"), true)),
                                     },
-                                    Cmd::PreviewTorrent(req) => match engine.preview_torrent(req).await {
-                                        Ok(pv) => send(Evt::Preview(Box::new(pv))),
-                                        Err(e) => send(Evt::PreviewError(format!("{e}"))),
+                                    Cmd::PreviewTorrent(id, req) => match engine.preview_torrent(req).await {
+                                        Ok(pv) => send(Evt::Preview(id, Box::new(pv))),
+                                        Err(e) => send(Evt::PreviewError(id, format!("{e}"))),
                                     },
                                     Cmd::CreateTorrent(req) => match engine.create_torrent(req).await {
                                         Ok(res) => {

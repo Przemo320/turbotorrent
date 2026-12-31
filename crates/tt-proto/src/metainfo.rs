@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tt_bencode::{
-    extract_info_raw_bytes, parse, sha1_bytes, sha256_bytes, BencodeError, BOwned, BVal,
+    extract_info_raw_bytes, parse, sha1_bytes, sha256_bytes, BOwned, BVal, BencodeError,
 };
 use url::Url;
 
@@ -167,7 +167,7 @@ impl TorrentMeta {
             .or_else(|| info.dict_get(b"name"))
             .and_then(BVal::as_bytes)
             .ok_or(ProtoError::MissingField("info.name"))?;
-        let name = sanitize_component(&String::from_utf8_lossy(name_bytes));
+        let name = checked_name(name_bytes)?;
 
         let piece_length_u64 = info
             .dict_get(b"piece length")
@@ -217,13 +217,16 @@ impl TorrentMeta {
                     .and_then(BVal::as_list)
                     .ok_or(ProtoError::MissingField("files[].path"))?;
 
+                if path_list.is_empty() || path_list.len() > 128 {
+                    return Err(ProtoError::InvalidMeta("invalid path depth".into()));
+                }
                 let mut rel = PathBuf::from(&name);
                 let mut display_parts = vec![name.clone()];
                 for comp in path_list {
                     let raw_c = comp
                         .as_bytes()
                         .ok_or(ProtoError::InvalidMeta("non-bytes path segment".into()))?;
-                    let clean = sanitize_component(&String::from_utf8_lossy(raw_c));
+                    let clean = checked_name(raw_c)?;
                     if !clean.is_empty() {
                         rel.push(&clean);
                         display_parts.push(clean);
@@ -266,9 +269,24 @@ impl TorrentMeta {
             }
             is_multi_file = files.len() > 1;
         } else {
-            return Err(ProtoError::MissingField("info.length / info.files / info.file tree"));
+            return Err(ProtoError::MissingField(
+                "info.length / info.files / info.file tree",
+            ));
         }
 
+        let mut unique = std::collections::HashSet::new();
+        for f in &files {
+            if !unique.insert(f.display_path.to_lowercase()) {
+                return Err(ProtoError::InvalidMeta("duplicate filename".into()));
+            }
+        }
+        for f in &files {
+            for (i, _) in f.display_path.match_indices('/') {
+                if unique.contains(&f.display_path[..i].to_lowercase()) {
+                    return Err(ProtoError::InvalidMeta("file/directory conflict".into()));
+                }
+            }
+        }
         let (info_hash, pieces) = if let Some(pieces_raw) = pieces_opt {
             if pieces_raw.is_empty() || !pieces_raw.len().is_multiple_of(20) {
                 return Err(ProtoError::InvalidMeta(
@@ -714,7 +732,10 @@ fn compute_v1_pieces_stream(
                 current.extend_from_slice(&buf[offset..offset + take]);
                 offset += take;
                 if current.len() == piece_len {
-                    batch.push(std::mem::replace(&mut current, Vec::with_capacity(piece_len)));
+                    batch.push(std::mem::replace(
+                        &mut current,
+                        Vec::with_capacity(piece_len),
+                    ));
                     if batch.len() >= 64 {
                         let computed: Vec<[u8; 20]> =
                             batch.par_iter().map(|p| sha1_bytes(p)).collect();
@@ -814,10 +835,7 @@ pub fn compute_merkle_root_16k(data: &[u8]) -> [u8; 32] {
     if data.is_empty() {
         return [0u8; 32];
     }
-    let mut nodes: Vec<[u8; 32]> = data
-        .chunks(BLOCK_SIZE as usize)
-        .map(sha256_bytes)
-        .collect();
+    let mut nodes: Vec<[u8; 32]> = data.chunks(BLOCK_SIZE as usize).map(sha256_bytes).collect();
 
     let next_pow2 = nodes.len().next_power_of_two();
     nodes.resize(next_pow2, [0u8; 32]);
@@ -843,7 +861,9 @@ fn collect_v2_file_tree(
     offset: &mut u64,
 ) -> Result<(), ProtoError> {
     let BVal::Dict(entries) = node else {
-        return Err(ProtoError::InvalidMeta("BEP 52 file tree node must be dict".into()));
+        return Err(ProtoError::InvalidMeta(
+            "BEP 52 file tree node must be dict".into(),
+        ));
     };
     for (k, val, _) in entries {
         if k.is_empty() {
@@ -874,7 +894,7 @@ fn collect_v2_file_tree(
                 .checked_add(length)
                 .ok_or_else(|| ProtoError::InvalidMeta("total torrent size overflow".into()))?;
         } else {
-            let seg = sanitize_component(&String::from_utf8_lossy(k));
+            let seg = checked_name(k)?;
             rel.push(&seg);
             disp.push(seg);
             collect_v2_file_tree(val, rel, disp, out_files, offset)?;
@@ -885,6 +905,43 @@ fn collect_v2_file_tree(
     Ok(())
 }
 
+fn checked_name(bytes: &[u8]) -> Result<String, ProtoError> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|_| ProtoError::InvalidMeta("invalid filename encoding".into()))?;
+    let base = raw
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        base.as_str(),
+        "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        base.strip_prefix(prefix)
+            .is_some_and(|s| s.chars().count() == 1 && s.chars().all(|c| c.is_numeric()))
+    });
+    if raw.is_empty()
+        || raw.len() > 255
+        || raw.ends_with(['.', ' '])
+        || raw
+            .chars()
+            .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+        || reserved
+    {
+        return Err(ProtoError::InvalidMeta("unsafe filename".into()));
+    }
+    Ok(raw.into())
+}
+#[test]
+fn portable_path_validation() {
+    for s in [
+        "..", ".", "a/b", "a\\b", "C:", "a:stream", "CON.txt", "nul", "x.", "LPT2.dat", ".. ",
+    ] {
+        assert!(checked_name(s.as_bytes()).is_err())
+    }
+    assert!(checked_name("zdjęcie.png".as_bytes()).is_ok());
+}
 fn sanitize_component(raw: &str) -> String {
     let filtered: String = raw
         .chars()
@@ -912,7 +969,8 @@ pub struct MagnetUri {
 
 impl MagnetUri {
     pub fn parse(uri: &str) -> Result<Self, ProtoError> {
-        let parsed = Url::parse(uri.trim()).map_err(|e| ProtoError::InvalidMagnet(e.to_string()))?;
+        let parsed =
+            Url::parse(uri.trim()).map_err(|e| ProtoError::InvalidMagnet(e.to_string()))?;
         if parsed.scheme() != "magnet" {
             return Err(ProtoError::InvalidMagnet("scheme must be magnet:".into()));
         }

@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::*;
 use tt_engine::{
-    list_logs, AddTorrentRequest, CategoryConfig, CreateTorrentRequest,
-    DetectedIndexer, EngineConfig, LogEntry, NetworkInterfaceInfo, PortCheckResponse, RssState,
-    SearchProvider, SearchResponse, TestProviderResponse, TorrentDetails,
-    TorrentPreview, TorrentState, TorrentSummary, UpdateCheckResponse, WsSnapshot,
+    list_logs, AddTorrentRequest, CategoryConfig, CreateTorrentRequest, DetectedIndexer,
+    EngineConfig, LogEntry, NetworkInterfaceInfo, PortCheckResponse, RssState, SearchProvider,
+    SearchResponse, TestProviderResponse, TorrentDetails, TorrentPreview, TorrentState,
+    TorrentSummary, UpdateCheckResponse, WsSnapshot,
 };
 use tt_proto::TorrentFormat;
 
@@ -188,7 +188,8 @@ pub struct TurboApp {
     // UI chrome & animacje
     pub popup: Option<Popup>,
     pub toast: Option<(Instant, String, bool)>,
-    pub pending_inputs: Vec<String>,
+    pub pending_inputs: VecDeque<String>,
+    pub preview_id: u64,
     splash_start: Option<Instant>,
     splash_done: bool,
     chrome_applied: bool,
@@ -201,7 +202,7 @@ impl TurboApp {
     pub fn new_live(ctx: &Context, config_dir: Option<PathBuf>, open_inputs: Vec<String>) -> Self {
         let mut app = Self::new_headless(ctx);
         app.config_dir_arg = config_dir.clone();
-        app.pending_inputs = open_inputs;
+        app.queue_inputs(open_inputs);
         app.splash_start = None;
         app.splash_done = false;
         let c = ctx.clone();
@@ -304,7 +305,8 @@ impl TurboApp {
 
             popup: None,
             toast: None,
-            pending_inputs: Vec::new(),
+            pending_inputs: VecDeque::new(),
+            preview_id: 0,
             splash_start: None,
             splash_done: true,
             chrome_applied: false,
@@ -356,20 +358,64 @@ impl TurboApp {
     }
 
     pub fn commit_cfg_buffers(&mut self) {
-        if let Ok(v) = self.cfg_port.trim().parse() { self.config_draft.listen_port = v; }
-        if let Ok(v) = self.cfg_max_peers.trim().parse() { self.config_draft.max_peers_per_torrent = v; }
-        if let Ok(v) = self.cfg_dl.trim().parse() { self.config_draft.max_download_kbps = v; }
-        if let Ok(v) = self.cfg_ul.trim().parse() { self.config_draft.max_upload_kbps = v; }
-        if let Ok(v) = self.cfg_act_dl.trim().parse() { self.config_draft.max_active_downloads = v; }
-        if let Ok(v) = self.cfg_act_ul.trim().parse() { self.config_draft.max_active_seeds = v; }
-        if let Ok(v) = self.cfg_cache.trim().parse() { self.config_draft.write_cache_mb = v; }
-        if let Ok(v) = self.cfg_sched_start.trim().parse::<u8>() { self.config_draft.scheduler_start_hour = v.min(23); }
-        if let Ok(v) = self.cfg_sched_end.trim().parse::<u8>() { self.config_draft.scheduler_end_hour = v.min(23); }
-        if let Ok(v) = self.cfg_sched_dl.trim().parse() { self.config_draft.scheduler_dl_kbps = v; }
-        if let Ok(v) = self.cfg_sched_ul.trim().parse() { self.config_draft.scheduler_ul_kbps = v; }
+        if let Ok(v) = self.cfg_port.trim().parse() {
+            self.config_draft.listen_port = v;
+        }
+        if let Ok(v) = self.cfg_max_peers.trim().parse() {
+            self.config_draft.max_peers_per_torrent = v;
+        }
+        if let Ok(v) = self.cfg_dl.trim().parse() {
+            self.config_draft.max_download_kbps = v;
+        }
+        if let Ok(v) = self.cfg_ul.trim().parse() {
+            self.config_draft.max_upload_kbps = v;
+        }
+        if let Ok(v) = self.cfg_act_dl.trim().parse() {
+            self.config_draft.max_active_downloads = v;
+        }
+        if let Ok(v) = self.cfg_act_ul.trim().parse() {
+            self.config_draft.max_active_seeds = v;
+        }
+        if let Ok(v) = self.cfg_cache.trim().parse() {
+            self.config_draft.write_cache_mb = v;
+        }
+        if let Ok(v) = self.cfg_sched_start.trim().parse::<u8>() {
+            self.config_draft.scheduler_start_hour = v.min(23);
+        }
+        if let Ok(v) = self.cfg_sched_end.trim().parse::<u8>() {
+            self.config_draft.scheduler_end_hour = v.min(23);
+        }
+        if let Ok(v) = self.cfg_sched_dl.trim().parse() {
+            self.config_draft.scheduler_dl_kbps = v;
+        }
+        if let Ok(v) = self.cfg_sched_ul.trim().parse() {
+            self.config_draft.scheduler_ul_kbps = v;
+        }
+    }
+
+    pub(crate) fn queue_inputs(&mut self, inputs: impl IntoIterator<Item = String>) {
+        let mut seen: HashSet<String> = self.pending_inputs.iter().cloned().collect();
+        if let Some(Popup::Add(m)) = &self.popup {
+            seen.insert(m.magnet_or_path.trim().to_owned());
+        }
+        for item in inputs {
+            let item = item.trim();
+            if !item.is_empty() && seen.insert(item.to_owned()) {
+                self.pending_inputs.push_back(item.to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn next_input(&mut self) {
+        if self.engine_ready && self.popup.is_none() && !self.closing {
+            if let Some(input) = self.pending_inputs.pop_front() {
+                self.open_add_modal(input);
+            }
+        }
     }
 
     pub fn open_add_modal(&mut self, initial: String) {
+        self.preview_id = self.preview_id.wrapping_add(1);
         let dir = self.config.download_dir.clone();
         self.popup = Some(Popup::Add(AddModal {
             magnet_or_path: initial,
@@ -521,10 +567,6 @@ impl TurboApp {
                         self.splash_start = Some(Instant::now());
                     }
                     self.send(Cmd::CheckUpdate(self.config.update_check_url.clone(), true));
-                    let inputs = std::mem::take(&mut self.pending_inputs);
-                    for inp in inputs {
-                        self.open_add_modal(inp);
-                    }
                 }
                 Evt::StartupError(err) => {
                     self.startup_error = Some(err);
@@ -551,7 +593,10 @@ impl TurboApp {
                     }
                     self.details = Some(*det);
                 }
-                Evt::Preview(pv) => {
+                Evt::Preview(id, pv) => {
+                    if id != self.preview_id {
+                        continue;
+                    }
                     if let Some(Popup::Add(m)) = &mut self.popup {
                         m.loading_preview = false;
                         m.error = None;
@@ -559,7 +604,10 @@ impl TurboApp {
                         m.preview = Some(*pv);
                     }
                 }
-                Evt::PreviewError(err) => {
+                Evt::PreviewError(id, err) => {
+                    if id != self.preview_id {
+                        continue;
+                    }
                     if let Some(Popup::Add(m)) = &mut self.popup {
                         m.loading_preview = false;
                         m.error = Some(err);
@@ -660,7 +708,8 @@ impl TurboApp {
         AddTorrentRequest {
             torrent_path: (!is_magnet).then_some(raw.clone()),
             magnet_uri: is_magnet.then_some(raw),
-            download_dir: (!m.download_dir.trim().is_empty()).then_some(m.download_dir.trim().to_string()),
+            download_dir: (!m.download_dir.trim().is_empty())
+                .then_some(m.download_dir.trim().to_string()),
             selected_files: selected,
             sequential: m.sequential,
             category: (!m.category.trim().is_empty()).then_some(m.category.trim().to_string()),
@@ -714,27 +763,48 @@ impl TurboApp {
             self.send(Cmd::Shutdown);
         }
 
-        // Przeciąganie plików .torrent na okno
-        if self.popup.is_none() {
-            let dropped: Vec<PathBuf> = ctx.input(|i| {
-                i.raw
-                    .dropped_files
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.as_ref())
+                .filter(|p| {
+                    p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+                })
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        });
+        if !dropped.is_empty() {
+            self.queue_inputs(dropped);
+        }
+        if self.screen == Screen::Transfers && self.popup.is_none() && !ctx.wants_keyboard_input() {
+            let links = ctx.input(|i| {
+                i.events
                     .iter()
-                    .filter_map(|f| f.path.clone())
-                    .collect()
+                    .filter_map(|event| match event {
+                        Event::Paste(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .flat_map(str::lines)
+                    .map(str::trim)
+                    .filter(|line| tt_proto::MagnetUri::parse(line).is_ok())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
             });
-            if let Some(first) = dropped
-                .into_iter()
-                .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")))
-            {
-                self.open_add_modal(first.to_string_lossy().into_owned());
+            if !links.is_empty() {
+                self.queue_inputs(links);
             }
         }
+        self.next_input();
 
         if ctx.input(|i| i.key_pressed(Key::Escape))
             && self.popup.is_some()
             && !self.update_install.as_ref().is_some_and(|s| s.is_busy())
         {
+            if matches!(self.popup, Some(Popup::Add(_))) {
+                self.pending_inputs.clear();
+            }
             self.update_install = None;
             self.popup = None;
         }
@@ -745,9 +815,20 @@ impl TurboApp {
                 let full = ui.max_rect();
                 ui.painter().rect_filled(full, 0, BG);
 
-                draw_bubbles(ui.painter(), rc(full.left(), full.top(), full.width(), full.height() - STATUS_H));
+                draw_bubbles(
+                    ui.painter(),
+                    rc(
+                        full.left(),
+                        full.top(),
+                        full.width(),
+                        full.height() - STATUS_H,
+                    ),
+                );
                 let section = self.section_label().to_owned();
-                let update_badge = self.latest_update.as_ref().map(|u| u.latest_version.as_str());
+                let update_badge = self
+                    .latest_update
+                    .as_ref()
+                    .map(|u| u.latest_version.as_str());
                 let badge_clicked = window_bar(
                     ui,
                     rc(full.left(), full.top(), full.width(), WIN_BAR_H),
@@ -760,7 +841,10 @@ impl TurboApp {
                     if let Some(info) = self.latest_update.clone() {
                         self.popup = Some(Popup::UpdateResult(info));
                     } else {
-                        self.send(Cmd::CheckUpdate(self.config.update_check_url.clone(), false));
+                        self.send(Cmd::CheckUpdate(
+                            self.config.update_check_url.clone(),
+                            false,
+                        ));
                     }
                 }
 
@@ -775,7 +859,12 @@ impl TurboApp {
                 crate::views::render_status_bar(
                     self,
                     ui,
-                    rc(full.left(), full.bottom() - STATUS_H, full.width(), STATUS_H),
+                    rc(
+                        full.left(),
+                        full.bottom() - STATUS_H,
+                        full.width(),
+                        STATUS_H,
+                    ),
                 );
 
                 if self.popup.is_none() {
@@ -788,11 +877,17 @@ impl TurboApp {
             let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("tt-drop")));
             let r = ctx.screen_rect();
             p.rect_filled(r, 0, Color32::from_black_alpha(196));
-            p.rect_stroke(r.shrink(16.0), 16, Stroke::new(2.0_f32, PRIMARY), StrokeKind::Inside);
+            p.rect_stroke(
+                r.shrink(16.0),
+                16,
+                Stroke::new(2.0_f32, PRIMARY),
+                StrokeKind::Inside,
+            );
             center_tx(
                 &p,
                 r.center(),
-                self.lang.tr("Upuść plik .torrent tutaj", "Drop a .torrent file here"),
+                self.lang
+                    .tr("Upuść plik .torrent tutaj", "Drop a .torrent file here"),
                 24.0,
                 true,
                 FG,
@@ -816,7 +911,14 @@ impl TurboApp {
                     if is_err { col(0x3D1418) } else { ACTIVE },
                     if is_err { RED } else { PRIMARY },
                 );
-                center_tx(&p, r.center(), &msg, 13.0, true, if is_err { RED } else { FG });
+                center_tx(
+                    &p,
+                    r.center(),
+                    &msg,
+                    13.0,
+                    true,
+                    if is_err { RED } else { FG },
+                );
                 ctx.request_repaint_after(Duration::from_secs(3) - age);
             } else {
                 self.toast = None;
@@ -842,19 +944,72 @@ impl TurboApp {
         let e = 5.0;
         let c = 12.0;
         let zones = [
-            ("tt-rs-nw", rc(r.left(), r.top(), c, c), ResizeDirection::NorthWest, CursorIcon::ResizeNwSe),
-            ("tt-rs-ne", rc(r.right() - c, r.top(), c, c), ResizeDirection::NorthEast, CursorIcon::ResizeNeSw),
-            ("tt-rs-sw", rc(r.left(), r.bottom() - c, c, c), ResizeDirection::SouthWest, CursorIcon::ResizeNeSw),
-            ("tt-rs-se", rc(r.right() - c, r.bottom() - c, c, c), ResizeDirection::SouthEast, CursorIcon::ResizeNwSe),
-            ("tt-rs-n", rc(r.left() + c, r.top(), (r.width() - 2.0 * c).max(0.0), e), ResizeDirection::North, CursorIcon::ResizeVertical),
-            ("tt-rs-s", rc(r.left() + c, r.bottom() - e, (r.width() - 2.0 * c).max(0.0), e), ResizeDirection::South, CursorIcon::ResizeVertical),
-            ("tt-rs-w", rc(r.left(), r.top() + c, e, (r.height() - 2.0 * c).max(0.0)), ResizeDirection::West, CursorIcon::ResizeHorizontal),
-            ("tt-rs-e", rc(r.right() - e, r.top() + c, e, (r.height() - 2.0 * c).max(0.0)), ResizeDirection::East, CursorIcon::ResizeHorizontal),
+            (
+                "tt-rs-nw",
+                rc(r.left(), r.top(), c, c),
+                ResizeDirection::NorthWest,
+                CursorIcon::ResizeNwSe,
+            ),
+            (
+                "tt-rs-ne",
+                rc(r.right() - c, r.top(), c, c),
+                ResizeDirection::NorthEast,
+                CursorIcon::ResizeNeSw,
+            ),
+            (
+                "tt-rs-sw",
+                rc(r.left(), r.bottom() - c, c, c),
+                ResizeDirection::SouthWest,
+                CursorIcon::ResizeNeSw,
+            ),
+            (
+                "tt-rs-se",
+                rc(r.right() - c, r.bottom() - c, c, c),
+                ResizeDirection::SouthEast,
+                CursorIcon::ResizeNwSe,
+            ),
+            (
+                "tt-rs-n",
+                rc(r.left() + c, r.top(), (r.width() - 2.0 * c).max(0.0), e),
+                ResizeDirection::North,
+                CursorIcon::ResizeVertical,
+            ),
+            (
+                "tt-rs-s",
+                rc(
+                    r.left() + c,
+                    r.bottom() - e,
+                    (r.width() - 2.0 * c).max(0.0),
+                    e,
+                ),
+                ResizeDirection::South,
+                CursorIcon::ResizeVertical,
+            ),
+            (
+                "tt-rs-w",
+                rc(r.left(), r.top() + c, e, (r.height() - 2.0 * c).max(0.0)),
+                ResizeDirection::West,
+                CursorIcon::ResizeHorizontal,
+            ),
+            (
+                "tt-rs-e",
+                rc(
+                    r.right() - e,
+                    r.top() + c,
+                    e,
+                    (r.height() - 2.0 * c).max(0.0),
+                ),
+                ResizeDirection::East,
+                CursorIcon::ResizeHorizontal,
+            ),
         ];
         for (id, zr, dir, cur) in zones {
-            let resp = ui.interact(zr, Id::new(id), Sense::drag()).on_hover_cursor(cur);
+            let resp = ui
+                .interact(zr, Id::new(id), Sense::drag())
+                .on_hover_cursor(cur);
             if resp.drag_started_by(PointerButton::Primary) {
-                ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
+                ui.ctx()
+                    .send_viewport_cmd(ViewportCommand::BeginResize(dir));
             }
         }
     }
@@ -938,9 +1093,12 @@ impl TurboApp {
             if retry {
                 self.startup_error = None;
                 let c = ctx.clone();
-                self.bridge = Some(EngineBridge::spawn(self.config_dir_arg.clone(), move || {
-                    c.request_repaint();
-                }));
+                self.bridge = Some(EngineBridge::spawn(
+                    self.config_dir_arg.clone(),
+                    move || {
+                        c.request_repaint();
+                    },
+                ));
             }
         }
         ctx.request_repaint();

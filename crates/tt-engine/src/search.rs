@@ -105,7 +105,11 @@ impl SearchManager {
         }
     }
 
-    fn client_for_url_and_bind(&self, url: &str, bind_ip: Option<IpAddr>) -> Result<Client, String> {
+    fn client_for_url_and_bind(
+        &self,
+        url: &str,
+        bind_ip: Option<IpAddr>,
+    ) -> Result<Client, String> {
         let Some(ip) = bind_ip else {
             return Ok(self.http.clone());
         };
@@ -286,7 +290,10 @@ impl SearchManager {
         match query_single_provider(&http, provider, "ubuntu", "").await {
             Ok(items) => TestProviderResponse {
                 ok: true,
-                message: format!("Połączenie OK (znaleziono {} pozycji testowych)", items.len()),
+                message: format!(
+                    "Połączenie OK (znaleziono {} pozycji testowych)",
+                    items.len()
+                ),
                 latency_ms: start.elapsed().as_millis() as u64,
             },
             Err(err) => TestProviderResponse {
@@ -318,13 +325,17 @@ impl SearchManager {
             DetectedIndexer {
                 name: "Jackett (Wszystkie indeksery)".to_string(),
                 kind: SearchProviderKind::Torznab,
-                url: format!("http://127.0.0.1:{jackett_port}/api/v2.0/indexers/all/results/torznab"),
+                url: format!(
+                    "http://127.0.0.1:{jackett_port}/api/v2.0/indexers/all/results/torznab"
+                ),
                 port: jackett_port,
                 reachable: has_jackett,
                 hint: if has_jackett {
-                    "Wykryto działający lokalny serwer Jackett — wklej API Key i dodaj źródło.".to_string()
+                    "Wykryto działający lokalny serwer Jackett — wklej API Key i dodaj źródło."
+                        .to_string()
                 } else {
-                    "Nie wykryto serwera na porcie 9117 (uruchom Jackett lub użyj własnego URL).".to_string()
+                    "Nie wykryto serwera na porcie 9117 (uruchom Jackett lub użyj własnego URL)."
+                        .to_string()
                 },
             },
             DetectedIndexer {
@@ -336,7 +347,8 @@ impl SearchManager {
                 hint: if has_prowlarr {
                     "Wykryto działający lokalny serwer Prowlarr — wklej API Key i sprawdź ID indeksera.".to_string()
                 } else {
-                    "Nie wykryto serwera na porcie 9696 (uruchom Prowlarr lub użyj własnego URL).".to_string()
+                    "Nie wykryto serwera na porcie 9696 (uruchom Prowlarr lub użyj własnego URL)."
+                        .to_string()
                 },
             },
         ]
@@ -458,9 +470,8 @@ async fn query_single_provider(
             } else {
                 p.url.trim().trim_end_matches('/')
             };
-            let lucene_q = url_encode_component(&format!(
-                "({query}) AND format:\"Archive BitTorrent\""
-            ));
+            let lucene_q =
+                url_encode_component(&format!("({query}) AND format:\"Archive BitTorrent\""));
             let url = format!(
                 "{base}/advancedsearch.php?q={lucene_q}&fl[]=identifier&fl[]=title&fl[]=item_size&fl[]=downloads&fl[]=date&fl[]=mediatype&rows=40&output=json"
             );
@@ -498,10 +509,7 @@ async fn query_single_provider(
                             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
                     })
                     .unwrap_or(0);
-                let downloads = doc
-                    .get("downloads")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(1);
+                let downloads = doc.get("downloads").and_then(|v| v.as_u64()).unwrap_or(1);
                 let pub_date = doc
                     .get("date")
                     .and_then(|v| v.as_str())
@@ -540,7 +548,10 @@ async fn query_single_provider(
             let sep = if base.contains('?') { '&' } else { '?' };
             let mut url = format!("{base}{sep}t=search&q={encoded_q}");
             if !p.api_key.trim().is_empty() {
-                url.push_str(&format!("&apikey={}", url_encode_component(p.api_key.trim())));
+                url.push_str(&format!(
+                    "&apikey={}",
+                    url_encode_component(p.api_key.trim())
+                ));
             }
             if let Some(cat_code) = map_torznab_category(category) {
                 url.push_str(&format!("&cat={cat_code}"));
@@ -613,7 +624,10 @@ async fn query_single_provider(
     }
 }
 
-pub fn parse_torznab_xml(xml: &str, provider: &SearchProvider) -> Result<Vec<SearchResultItem>, String> {
+pub fn parse_torznab_xml(
+    xml: &str,
+    provider: &SearchProvider,
+) -> Result<Vec<SearchResultItem>, String> {
     if let Some(err_block) = extract_tag_slice(xml, "error") {
         if let Some(desc) = extract_attr_value(err_block, "description") {
             return Err(format!("Torznab: {}", xml_unescape(desc)));
@@ -621,7 +635,11 @@ pub fn parse_torznab_xml(xml: &str, provider: &SearchProvider) -> Result<Vec<Sea
     }
 
     let mut out = Vec::new();
-    let item_tag = if xml.contains("<item") { "item" } else { "entry" };
+    let item_tag = if xml.contains("<item") {
+        "item"
+    } else {
+        "entry"
+    };
     let mut cursor = 0usize;
     let open_pat = format!("<{item_tag}");
     let close_pat = format!("</{item_tag}>");
@@ -655,7 +673,13 @@ pub fn parse_torznab_xml(xml: &str, provider: &SearchProvider) -> Result<Vec<Sea
             .to_string();
         let details_url = extract_tag_text(block, "comments")
             .map(xml_unescape)
-            .unwrap_or_else(|| if link.starts_with("http") { link.clone() } else { String::new() });
+            .unwrap_or_else(|| {
+                if link.starts_with("http") {
+                    link.clone()
+                } else {
+                    String::new()
+                }
+            });
         let pub_date = extract_tag_text(block, "pubDate")
             .or_else(|| extract_tag_text(block, "updated"))
             .map(xml_unescape)
@@ -772,7 +796,10 @@ pub fn parse_torznab_xml(xml: &str, provider: &SearchProvider) -> Result<Vec<Sea
     Ok(out)
 }
 
-fn parse_json_search(bytes: &[u8], provider: &SearchProvider) -> Result<Vec<SearchResultItem>, String> {
+fn parse_json_search(
+    bytes: &[u8],
+    provider: &SearchProvider,
+) -> Result<Vec<SearchResultItem>, String> {
     let val: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("Błędny JSON: {e}"))?;
     let arr = val
@@ -887,7 +914,10 @@ pub fn extract_info_hash_from_magnet(uri: &str) -> String {
         return String::new();
     };
     let rest = &lower[idx + "urn:btih:".len()..];
-    let raw: String = rest.chars().take_while(|&c| c != '&' && !c.is_whitespace()).collect();
+    let raw: String = rest
+        .chars()
+        .take_while(|&c| c != '&' && !c.is_whitespace())
+        .collect();
     if raw.len() == 40 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
         return raw;
     }
@@ -1037,7 +1067,11 @@ fn xml_unescape(s: &str) -> String {
 }
 
 fn matches_local_query(title: &str, category: &str, query: &str) -> bool {
-    let hay = format!("{} {}", title.to_ascii_lowercase(), category.to_ascii_lowercase());
+    let hay = format!(
+        "{} {}",
+        title.to_ascii_lowercase(),
+        category.to_ascii_lowercase()
+    );
     query
         .split_whitespace()
         .all(|tok| hay.contains(&tok.to_ascii_lowercase()))
@@ -1083,7 +1117,10 @@ mod tests {
         assert_eq!(items[0].seeders, 420);
         assert_eq!(items[0].leechers, 65);
         assert_eq!(items[0].size_bytes, 6_123_456_789);
-        assert_eq!(items[0].info_hash, "aabbccddeeff00112233445566778899aabbccdd");
+        assert_eq!(
+            items[0].info_hash,
+            "aabbccddeeff00112233445566778899aabbccdd"
+        );
         assert!(items[0].magnet_or_torrent.starts_with("magnet:?"));
         assert_eq!(items[0].category, "Software");
     }
@@ -1149,13 +1186,18 @@ mod tests {
         let p = default_builtin_providers()[1].clone();
         let items = parse_json_search(json, &p).unwrap();
         assert_eq!(items.len(), 1);
-        assert!(items[0].magnet_or_torrent.starts_with("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
+        assert!(items[0]
+            .magnet_or_torrent
+            .starts_with("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
         assert_eq!(items[0].size_bytes, 123_456);
     }
 
     #[tokio::test]
     async fn test_import_providers_json_merges_cleanly() {
-        let uniq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let path = std::env::temp_dir().join(format!("tt_imp_{uniq}.json"));
         let mgr = SearchManager::load(path.clone());
         let before = mgr.get_providers().await.len();
@@ -1169,7 +1211,9 @@ mod tests {
         let (count, all) = mgr.import_providers_from_json(import_json).await.unwrap();
         assert_eq!(count, 1);
         assert_eq!(all.len(), before + 1);
-        assert!(all.iter().any(|p| p.id == "custom_tz" && p.api_key == "abc"));
+        assert!(all
+            .iter()
+            .any(|p| p.id == "custom_tz" && p.api_key == "abc"));
 
         let out_export = std::env::temp_dir().join(format!("tt_exp_{uniq}.json"));
         let exported = mgr.export_providers_to_path(&out_export).await.unwrap();

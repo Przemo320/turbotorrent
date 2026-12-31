@@ -212,9 +212,11 @@ impl PiecePicker {
                 continue;
             }
             let lower = f.display_path.to_ascii_lowercase();
-            let is_media = [".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".mp3", ".flac"]
-                .iter()
-                .any(|ext| lower.ends_with(ext));
+            let is_media = [
+                ".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".mp3", ".flac",
+            ]
+            .iter()
+            .any(|ext| lower.ends_with(ext));
             if !is_media {
                 continue;
             }
@@ -374,7 +376,11 @@ impl PiecePicker {
         } else {
             active_keys.sort_by_key(|&p| {
                 let pr = self.piece_priorities.get(p as usize).copied().unwrap_or(1);
-                let av = self.availability.get(p as usize).copied().unwrap_or(u32::MAX);
+                let av = self
+                    .availability
+                    .get(p as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX);
                 (Reverse(pr), av)
             });
         }
@@ -575,9 +581,7 @@ impl PiecePicker {
             })
             .min_by_key(|&i| {
                 let pr = self.piece_priorities.get(i).copied().unwrap_or(1);
-                let edge_tier = if self.sequential
-                    && self.media_edge_pieces.contains(&(i as u32))
-                {
+                let edge_tier = if self.sequential && self.media_edge_pieces.contains(&(i as u32)) {
                     0u8
                 } else {
                     1u8

@@ -302,7 +302,17 @@ pub fn glyph(p: &Painter, at: Pos2, name: &str, c: Color32) {
             line(&[(-5.0, -4.5), (-0.5, -3.5), (3.5, 0.5), (4.5, 5.0)], 1.5);
         }
         "logs" => {
-            line(&[(-7.0, 1.0), (-4.0, 1.0), (-2.0, -4.5), (1.0, 5.0), (3.5, 0.0), (7.0, 0.0)], 1.6);
+            line(
+                &[
+                    (-7.0, 1.0),
+                    (-4.0, 1.0),
+                    (-2.0, -4.5),
+                    (1.0, 5.0),
+                    (3.5, 0.0),
+                    (7.0, 0.0),
+                ],
+                1.6,
+            );
         }
         "settings" => {
             line(&[(-6.5, -3.5), (6.5, -3.5)], 1.5);
@@ -311,7 +321,17 @@ pub fn glyph(p: &Painter, at: Pos2, name: &str, c: Color32) {
             p.circle_filled(pt(2.5, 3.5), 2.3, c);
         }
         "bolt" => {
-            line(&[(1.5, -7.0), (-4.5, 0.5), (0.5, 0.5), (-1.5, 7.0), (4.5, -0.5), (-0.5, -0.5)], 1.6);
+            line(
+                &[
+                    (1.5, -7.0),
+                    (-4.5, 0.5),
+                    (0.5, 0.5),
+                    (-1.5, 7.0),
+                    (4.5, -0.5),
+                    (-0.5, -0.5),
+                ],
+                1.6,
+            );
         }
         "eco" => {
             boxx(-5.0, -5.0, 10.0, 10.0, 5);
@@ -329,8 +349,27 @@ pub fn glyph(p: &Painter, at: Pos2, name: &str, c: Color32) {
             ));
         }
         "folder" => {
-            line(&[(-7.0, 5.0), (-7.0, -5.0), (-1.5, -5.0), (0.5, -3.0), (6.5, -3.0), (6.5, -0.5)], 1.45);
-            line(&[(-7.0, 5.0), (-4.5, -0.5), (7.5, -0.5), (5.0, 5.0), (-7.0, 5.0)], 1.45);
+            line(
+                &[
+                    (-7.0, 5.0),
+                    (-7.0, -5.0),
+                    (-1.5, -5.0),
+                    (0.5, -3.0),
+                    (6.5, -3.0),
+                    (6.5, -0.5),
+                ],
+                1.45,
+            );
+            line(
+                &[
+                    (-7.0, 5.0),
+                    (-4.5, -0.5),
+                    (7.5, -0.5),
+                    (5.0, 5.0),
+                    (-7.0, 5.0),
+                ],
+                1.45,
+            );
         }
         "trash" => {
             boxx(-4.5, -3.5, 9.0, 10.0, 2);
@@ -348,7 +387,18 @@ pub fn glyph(p: &Painter, at: Pos2, name: &str, c: Color32) {
         }
         "check" => line(&[(-4.5, 0.0), (-1.0, 3.5), (5.0, -4.0)], 1.8),
         "refresh" => {
-            line(&[(-5.0, -1.0), (-3.5, -4.8), (1.0, -5.5), (4.8, -3.0), (5.2, 1.5), (2.5, 5.0), (-2.0, 5.2)], 1.5);
+            line(
+                &[
+                    (-5.0, -1.0),
+                    (-3.5, -4.8),
+                    (1.0, -5.5),
+                    (4.8, -3.0),
+                    (5.2, 1.5),
+                    (2.5, 5.0),
+                    (-2.0, 5.2),
+                ],
+                1.5,
+            );
             line(&[(2.2, -6.5), (5.0, -2.8), (1.2, -2.2)], 1.4);
         }
         "download" => {
@@ -382,7 +432,12 @@ pub fn window_bar(
     let btn_h = 28.0;
     let gap = 6.0;
     let controls_w = btn_w * 3.0 + gap * 2.0 + 18.0;
-    let drag_r = rc(r.left(), r.top(), (r.width() - controls_w).max(0.0), r.height());
+    let drag_r = rc(
+        r.left(),
+        r.top(),
+        (r.width() - controls_w).max(0.0),
+        r.height(),
+    );
     let drag = ui.interact(drag_r, Id::new("tt-win-drag"), Sense::click_and_drag());
     if drag.drag_started_by(PointerButton::Primary) {
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
@@ -406,7 +461,10 @@ pub fn window_bar(
         .x;
     let div_x = brand_x + brand_w + 12.0;
     p.line_segment(
-        [pos2(div_x, r.center().y - 10.0), pos2(div_x, r.center().y + 10.0)],
+        [
+            pos2(div_x, r.center().y - 10.0),
+            pos2(div_x, r.center().y + 10.0),
+        ],
         Stroke::new(1.0_f32, LINE),
     );
     let mut cur_x = div_x + 12.0;
@@ -445,7 +503,11 @@ pub fn window_bar(
         &badge,
         11.5,
         true,
-        if update_ver.is_some() { ACCENT_GLOW } else { MUTE },
+        if update_ver.is_some() {
+            ACCENT_GLOW
+        } else {
+            MUTE
+        },
     );
     if bresp.clicked() {
         badge_clicked = true;
@@ -464,7 +526,11 @@ pub fn window_bar(
             &p,
             ur,
             9,
-            if uresp.hovered() { PRIMARY_HOVER } else { PRIMARY },
+            if uresp.hovered() {
+                PRIMARY_HOVER
+            } else {
+                PRIMARY
+            },
             ACCENT_GLOW,
         );
         center_tx(&p, ur.center(), &utxt, 11.0, true, FG);
@@ -488,7 +554,12 @@ pub fn window_bar(
                 lang.tr("Maksymalizuj", "Maximize")
             },
         ),
-        ("tt-close", bx + (btn_w + gap) * 2.0, "close", lang.tr("Zamknij", "Close")),
+        (
+            "tt-close",
+            bx + (btn_w + gap) * 2.0,
+            "close",
+            lang.tr("Zamknij", "Close"),
+        ),
     ];
     for (id, x, kind, tip) in specs {
         let ctrl_r = rc(x, by, btn_w, btn_h);
@@ -496,12 +567,20 @@ pub fn window_bar(
         let is_close = kind == "close";
         let hovered = resp.hovered();
         let bg = if hovered {
-            if is_close { CLOSE_RED } else { ACTIVE }
+            if is_close {
+                CLOSE_RED
+            } else {
+                ACTIVE
+            }
         } else {
             TILE
         };
         let border = if hovered {
-            if is_close { col(0xFF5A6E) } else { PRIMARY }
+            if is_close {
+                col(0xFF5A6E)
+            } else {
+                PRIMARY
+            }
         } else {
             LINE
         };
@@ -514,7 +593,12 @@ pub fn window_bar(
                 p.line_segment([c + vec2(-5.0, 0.0), c + vec2(5.0, 0.0)], st);
             }
             "max" => {
-                p.rect_stroke(Rect::from_center_size(c, vec2(9.5, 9.5)), 2, st, StrokeKind::Middle);
+                p.rect_stroke(
+                    Rect::from_center_size(c, vec2(9.5, 9.5)),
+                    2,
+                    st,
+                    StrokeKind::Middle,
+                );
             }
             "restore" => {
                 let back = Rect::from_center_size(c + vec2(1.4, -1.4), vec2(7.5, 7.5));
@@ -598,11 +682,23 @@ pub fn button(
         .layout_no_wrap(label.to_owned(), font(12.5, true), fg)
         .size()
         .x;
-    let off = if ico.is_empty() || label.is_empty() { 0.0 } else { 10.0 };
+    let off = if ico.is_empty() || label.is_empty() {
+        0.0
+    } else {
+        10.0
+    };
     if !ico.is_empty() {
         glyph(
             p,
-            r.center() - vec2(if label.is_empty() { 0.0 } else { lw * 0.5 + 3.0 }, 0.0),
+            r.center()
+                - vec2(
+                    if label.is_empty() {
+                        0.0
+                    } else {
+                        lw * 0.5 + 3.0
+                    },
+                    0.0,
+                ),
             ico,
             fg,
         );
@@ -622,7 +718,13 @@ pub fn text_input(
 ) -> bool {
     let id = ui.make_persistent_id(id);
     let active = ui.memory(|m| m.has_focus(id));
-    card(ui.painter(), r, 11, INPUT, if active { PRIMARY } else { LINE });
+    card(
+        ui.painter(),
+        r,
+        11,
+        INPUT,
+        if active { PRIMARY } else { LINE },
+    );
     let te = TextEdit::singleline(buf)
         .id(id)
         .frame(false)

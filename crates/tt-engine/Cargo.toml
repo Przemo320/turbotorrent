@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+pp-updater={path="../../../pp-core/pp-updater"}
+if-addrs = "0.13"
+fs2 = "0.4"
+tempfile = "3"
 tt-bencode = { path = "../tt-bencode" }
 tt-proto = { path = "../tt-proto" }
 tt-discovery = { path = "../tt-discovery" }

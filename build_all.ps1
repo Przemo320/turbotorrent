@@ -10,7 +10,7 @@ $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $StageDir = Join-Path $RootDir "target\release_bundle"
 $DistDir = Join-Path $RootDir "dist"
 $SignScript = Join-Path $RootDir "sign_release.ps1"
-$Version = "1.0.0"
+$Version = "2.0.0"
 
 Write-Host "=== [1/4] Testy i kompilacja TurboTorrent (100% Rust Release) ===" -ForegroundColor Cyan
 Push-Location $RootDir
@@ -32,8 +32,9 @@ if (-not (Test-Path $AppExeSrc)) {
 if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
 New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 $AppExe = Join-Path $StageDir "turbotorrent.exe"
+Copy-Item (Join-Path $RootDir "target\release\tt-daemon.exe") $StageDir -Force
 Copy-Item -Path $AppExeSrc -Destination $AppExe -Force
-foreach ($doc in @("README.md", "LICENSE")) {
+foreach ($doc in @("README-2.0.md", "TurboTorrent-WebUI.cmd", "README.md", "LICENSE")) {
     $src = Join-Path $RootDir $doc
     if (Test-Path $src) { Copy-Item $src (Join-Path $StageDir $doc) -Force }
 }

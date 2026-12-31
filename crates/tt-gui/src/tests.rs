@@ -139,7 +139,10 @@ fn snapshot(w: usize, h: usize, name: &str, screen: Screen) {
     for step in 0..5 {
         let mut events = Vec::new();
         if name == "tt_settings_bottom" && step == 1 {
-            events.push(egui::Event::PointerMoved(pos2(w as f32 * 0.5, h as f32 * 0.5)));
+            events.push(egui::Event::PointerMoved(pos2(
+                w as f32 * 0.5,
+                h as f32 * 0.5,
+            )));
             events.push(egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
                 delta: vec2(0.0, -700.0),
@@ -147,7 +150,10 @@ fn snapshot(w: usize, h: usize, name: &str, screen: Screen) {
             });
         }
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w as f32, h as f32))),
+            screen_rect: Some(Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(w as f32, h as f32),
+            )),
             events,
             ..Default::default()
         };
@@ -207,14 +213,14 @@ fn snapshot(w: usize, h: usize, name: &str, screen: Screen) {
                     let uv = a.uv + (b.uv - a.uv) * j + (c.uv - a.uv) * k;
                     let mut color = sample(tex, uv);
                     for n in 0..4 {
-                        color[n] *= (i * a.color[n] as f32
-                            + j * b.color[n] as f32
-                            + k * c.color[n] as f32)
-                            / 255.0;
+                        color[n] *=
+                            (i * a.color[n] as f32 + j * b.color[n] as f32 + k * c.color[n] as f32)
+                                / 255.0;
                     }
                     for n in 0..3 {
                         let o = (y * w + x) * 3 + n;
-                        buf[o] = (color[n] + buf[o] as f32 * (1.0 - color[3] / 255.0)).round() as u8;
+                        buf[o] =
+                            (color[n] + buf[o] as f32 * (1.0 - color[3] / 255.0)).round() as u8;
                     }
                 }
             }
@@ -240,4 +246,49 @@ fn preview() {
     snapshot(960, 640, "tt_settings_narrow", Screen::Settings);
     snapshot(1240, 800, "tt_search", Screen::Search);
     snapshot(1240, 800, "tt_logs", Screen::Diagnostics);
+}
+
+#[test]
+fn input_queue_preserves_order_and_active_dialog() {
+    use crate::app::Popup;
+    let ctx = Context::default();
+    let mut app = TurboApp::new_headless(&ctx);
+    app.queue_inputs([" a.torrent ", "b.torrent", "", "a.torrent"].map(String::from));
+    app.next_input();
+    assert!(app.popup.is_none());
+    app.engine_ready = true;
+    app.next_input();
+    let first = app.preview_id;
+    app.queue_inputs(["b.torrent", "a.torrent", "c.torrent"].map(String::from));
+    app.next_input();
+    for name in ["a.torrent", "b.torrent", "c.torrent"] {
+        let Some(Popup::Add(m)) = app.popup.take() else {
+            panic!("missing dialog")
+        };
+        assert_eq!(m.magnet_or_path, name);
+        app.next_input();
+    }
+    assert!(app.popup.is_none());
+    assert_ne!(first, app.preview_id);
+}
+
+#[test]
+fn pasted_magnets_are_confirmed_individually() {
+    use crate::app::Popup;
+    let ctx = Context::default();
+    let mut app = TurboApp::new_headless(&ctx);
+    app.engine_ready = true;
+    let a = "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let b = "magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    let input = egui::RawInput {
+        events: vec![egui::Event::Paste(format!("{a}\r\ninvalid\n{a}\n{b}"))],
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| app.frame(ctx));
+    let Some(Popup::Add(m)) = app.popup.take() else {
+        panic!("missing dialog")
+    };
+    assert_eq!(m.magnet_or_path, a);
+    assert_eq!(app.pending_inputs.len(), 1);
+    assert_eq!(app.pending_inputs.front().unwrap(), b);
 }

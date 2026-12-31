@@ -18,7 +18,7 @@ fn cache() -> &'static Mutex<Option<InterfaceCache>> {
 pub fn list_network_interfaces() -> Vec<NetworkInterfaceInfo> {
     if let Ok(guard) = cache().lock() {
         if let Some(ref c) = *guard {
-            if c.fetched_at.elapsed() < Duration::from_secs(4) {
+            if c.fetched_at.elapsed() < Duration::from_millis(100) {
                 return c.items.clone();
             }
         }
@@ -151,11 +151,15 @@ unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
 
 #[cfg(not(windows))]
 fn enumerate_interfaces_uncached() -> Vec<NetworkInterfaceInfo> {
-    vec![NetworkInterfaceInfo {
-        name: "Loopback (127.0.0.1)".to_string(),
-        ip: "127.0.0.1".to_string(),
-        is_up: true,
-    }]
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| NetworkInterfaceInfo {
+            name: a.name.clone(),
+            ip: a.ip().to_string(),
+            is_up: is_ip_bindable(a.ip()),
+        })
+        .collect()
 }
 
 pub fn is_ip_bindable(ip: IpAddr) -> bool {
@@ -173,7 +177,13 @@ pub fn evaluate_interface_binding(bind_interface: &str) -> (Option<IpAddr>, bool
     }
 
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        if is_ip_bindable(ip) {
+        if !ip.is_unspecified()
+            && is_ip_bindable(ip)
+            && (ip.is_loopback()
+                || list_network_interfaces()
+                    .iter()
+                    .any(|a| a.is_up && a.ip.parse() == Ok(ip)))
+        {
             return (Some(ip), false);
         } else {
             return (None, true);
@@ -184,7 +194,7 @@ pub fn evaluate_interface_binding(bind_interface: &str) -> (Option<IpAddr>, bool
     let ifaces = list_network_interfaces();
     // Prefer matching IPv4 address for adapter name
     for iface in &ifaces {
-        if iface.name.to_ascii_lowercase().contains(&lower) {
+        if iface.is_up && iface.name.to_ascii_lowercase() == lower {
             if let Ok(ip @ IpAddr::V4(_)) = iface.ip.parse::<IpAddr>() {
                 if is_ip_bindable(ip) {
                     return (Some(ip), false);
@@ -193,7 +203,7 @@ pub fn evaluate_interface_binding(bind_interface: &str) -> (Option<IpAddr>, bool
         }
     }
     for iface in &ifaces {
-        if iface.name.to_ascii_lowercase().contains(&lower) {
+        if iface.is_up && iface.name.to_ascii_lowercase() == lower {
             if let Ok(ip) = iface.ip.parse::<IpAddr>() {
                 if is_ip_bindable(ip) {
                     return (Some(ip), false);

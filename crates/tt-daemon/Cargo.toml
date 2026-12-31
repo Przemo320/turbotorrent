@@ -9,6 +9,8 @@ name = "tt-daemon"
 path = "src/main.rs"
 
 [dependencies]
+rand.workspace = true
+hex.workspace = true
 tt-engine = { path = "../tt-engine" }
 axum.workspace = true
 futures.workspace = true

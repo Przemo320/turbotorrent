@@ -1,0 +1,23 @@
+<!doctype html><html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TurboTorrent • Transfery</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:860px;background:#000;color:#f5f7ff;font:15px system-ui;padding:30px 18px}h1{font-size:25px;letter-spacing:-1px;margin:0}b{color:#6398ff}header,form,nav,.line{display:flex;align-items:center;gap:8px}header,.line{justify-content:space-between}button,input{font:inherit;border:1px solid #252735;color:inherit;background:#141720;border-radius:11px;padding:12px;min-width:0}button{cursor:pointer}button:hover{border-color:#5489ff}input{flex:1;background:#0a0c11}form button,button.active{background:#2f6bff;border-color:#2f6bff}form{margin:26px 0 16px}article{padding:18px;border:1px solid #232630;border-radius:16px;background:#0b0c11;margin:12px 0}strong{overflow-wrap:anywhere;line-height:1.55}small,#status{color:#a6b0c7}progress{width:100%;height:7px;accent-color:#4486ff;margin:15px 0}#speed{font-size:24px;margin-top:30px;font-weight:650}nav{margin:20px 0;flex-wrap:wrap}nav button,article button{padding:7px 12px;font-size:13px}#msg{color:#ffb88d;overflow-wrap:anywhere}[hidden]{display:none}
+</style><header><h1><b>↯</b> TurboTorrent</h1><small id="status">Panel lokalny</small></header>
+<form id="auth"><input type=password placeholder="Token dostępu" aria-label="Token dostępu" required><button>Połącz</button></form>
+<p id="msg" role=alert></p><main hidden><div id="speed"></div><small>pobieranie　 /　 wysyłanie</small><form id="add"><input required placeholder="Wklej link magnet" aria-label="Link magnet"><button>+ Dodaj</button></form><nav></nav><section></section><button id="leave">Rozłącz</button></main>
+<script>
+const $=s=>document.querySelector(s),txt=(s,v)=>$(s).textContent=v;
+let token='',filter='',busy=false,items=[];
+async function api(path,body){
+const r=await fetch('/api/torrents'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,cache:'no-store',redirect:'error'});
+if(!r.ok)throw Error(r.status===401?'Sprawdź token dostępu.':(await r.json()).error||r.status);return r.json()}
+function el(type,parent,text){const a=document.createElement(type);a.textContent=text;parent.append(a);return a}
+const rate=n=>(n/1048576).toFixed(2)+' MiB/s',states={downloading:'Pobieranie',seeding:'Udostępnianie',paused:'Pauza',checking:'Sprawdzanie',queued:'Kolejka',fetching_metadata:'Metadane',error:'Błąd'};
+function draw(){const area=$('section');area.replaceChildren();const sum=k=>items.reduce((s,t)=>s+t[k],0);txt('#speed','↓ '+rate(sum('download_bps'))+'　↑ '+rate(sum('upload_bps')));
+for(const t of items.filter(t=>!filter||t.state===filter)){
+ const card=el('article',area,''),top=el('div',card,'');top.className='line';el('strong',top,t.name);const pause=t.state!=='paused';el('button',top,pause?'Pauza':'Wznów').onclick=()=>run('/'+encodeURIComponent(t.id)+(pause?'/pause':'/resume'),{});
+ const p=el('progress',card,'');p.value=t.progress;p.max=1;el('small',card,(states[t.state]||t.state)+'　'+(100*t.progress).toFixed(1)+'%　 •　↓ '+rate(t.download_bps))}
+ if(!area.children.length)el('small',area,'Brak transferów w tym widoku.')}
+for(const [v,label] of Object.entries({'':'Wszystkie',downloading:'Pobieranie',seeding:'Udostępnianie',paused:'Pauza'})){let b=el('button',$('nav'),label);b.classList.toggle('active',!v);b.onclick=()=>{filter=v;document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x===b));draw()}}
+async function run(path,body){if(busy||!token)return;busy=true;try{if(body){await api(path,body);if(!path)$('#add').reset()}items=await api('');$('main').hidden=false;$('#auth').hidden=true;txt('#status','Transfery: '+items.length);txt('#msg','');draw()}catch(e){txt('#msg',e.message);txt('#status','Błąd połączenia');if(!body)token='';$('#auth').hidden=!!token}finally{busy=false}}
+$('#auth').onsubmit=e=>{e.preventDefault();token=$('#auth input').value.trim();$('#auth').reset();run()};$('#add').onsubmit=e=>{e.preventDefault();let uri=$('#add input').value.trim();if(!/^magnet:\?/i.test(uri))return txt('#msg','Wymagany link magnet.');run('',{magnet_uri:uri})};$('#leave').onclick=()=>location.reload();setInterval(()=>{if(!document.hidden)run()},2500)
+</script></html>

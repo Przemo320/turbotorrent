@@ -17,5 +17,6 @@ name = "tt-portable"
 path = "src/bin/tt_portable.rs"
 
 [dependencies]
+pp-installer={path="../../../pp-core/pp-installer"}
 sha2.workspace = true
 hex.workspace = true

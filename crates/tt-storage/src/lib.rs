@@ -50,10 +50,7 @@ pub struct FastResumeData {
 }
 
 enum DiskJob {
-    WritePiece {
-        piece_index: u32,
-        data: Bytes,
-    },
+    WritePiece { piece_index: u32, data: Bytes },
     Flush(oneshot::Sender<Result<(), StorageError>>),
 }
 
@@ -250,7 +247,13 @@ impl TorrentStorage {
         let handles_init = Arc::clone(&handles);
 
         let (bitfield, uploaded_prev) = tokio::task::spawn_blocking(move || {
-            init_files_and_resume(&meta_init, &dir_init, &files_init, &handles_init, preallocate)
+            init_files_and_resume(
+                &meta_init,
+                &dir_init,
+                &files_init,
+                &handles_init,
+                preallocate,
+            )
         })
         .await??;
 
@@ -366,10 +369,7 @@ impl TorrentStorage {
     }
 
     pub fn take_disk_error(&self) -> Option<String> {
-        self.last_disk_error
-            .write()
-            .ok()
-            .and_then(|mut g| g.take())
+        self.last_disk_error.write().ok().and_then(|mut g| g.take())
     }
 
     pub fn report_disk_error(&self, msg: String) {
@@ -394,7 +394,8 @@ impl TorrentStorage {
         }
         let meta = Arc::clone(&self.meta);
         let handles = Arc::clone(&self.handles);
-        let bf = tokio::task::spawn_blocking(move || verify_all_pieces_sync(&meta, &handles)).await?;
+        let bf =
+            tokio::task::spawn_blocking(move || verify_all_pieces_sync(&meta, &handles)).await?;
         let _ = self.save_fast_resume(&bf, uploaded_bytes).await;
         Ok(bf)
     }
@@ -418,6 +419,18 @@ impl TorrentStorage {
 
         tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
             fs::create_dir_all(&new_dir_clone)?;
+            for (entry, src) in meta.files.iter().zip(old_files.iter()) {
+                let dst = new_dir_clone.join(&entry.path);
+                reject_links(&new_dir_clone, &dst)?;
+                reject_links(&old_dir, src)?;
+                if src != &dst && dst.try_exists()? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "Destination file already exists",
+                    )
+                    .into());
+                }
+            }
             for (entry, src_path) in meta.files.iter().zip(old_files.iter()) {
                 let dst_path = new_dir_clone.join(&entry.path);
                 if let Some(parent) = dst_path.parent() {
@@ -438,9 +451,7 @@ impl TorrentStorage {
                 if let Some(parent) = new_res.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                if fs::rename(&old_res, &new_res).is_err()
-                    && fs::copy(&old_res, &new_res).is_ok()
-                {
+                if fs::rename(&old_res, &new_res).is_err() && fs::copy(&old_res, &new_res).is_ok() {
                     let _ = fs::remove_file(&old_res);
                 }
             }
@@ -562,8 +573,7 @@ impl TorrentStorage {
 
         let meta = Arc::clone(&self.meta);
         let handles = Arc::clone(&self.handles);
-        let global_offset =
-            (piece_index as u64) * (self.meta.piece_length as u64) + (begin as u64);
+        let global_offset = (piece_index as u64) * (self.meta.piece_length as u64) + (begin as u64);
         let len_usize = length as usize;
 
         tokio::task::spawn_blocking(move || {
@@ -792,6 +802,42 @@ fn read_range_sync(
     Ok(())
 }
 
+fn reject_links(root: &Path, path: &Path) -> io::Result<()> {
+    let mut current = root.to_path_buf();
+    for segment in path
+        .strip_prefix(root)
+        .map_err(io::Error::other)?
+        .components()
+    {
+        if !matches!(segment, std::path::Component::Normal(_)) {
+            return Err(io::Error::other("invalid torrent path"));
+        }
+        current.push(segment);
+        let md = match fs::symlink_metadata(&current) {
+            Ok(md) => md,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if md.file_attributes() & 0x400 != 0 {
+                return Err(io::Error::other("reparse point"));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.is_file() && md.nlink() > 1 {
+                return Err(io::Error::other("hard link"));
+            }
+        }
+        if md.is_symlink() {
+            return Err(io::Error::other("symbolic link"));
+        }
+    }
+    Ok(())
+}
 fn init_files_and_resume(
     meta: &TorrentMeta,
     download_dir: &Path,
@@ -800,6 +846,9 @@ fn init_files_and_resume(
     preallocate: bool,
 ) -> Result<(BitField, u64), StorageError> {
     fs::create_dir_all(download_dir)?;
+    for path in abs_files {
+        reject_links(download_dir, path)?;
+    }
 
     let mut all_existing_match_size = true;
     let mut any_non_empty_exists = false;
@@ -844,7 +893,8 @@ fn init_files_and_resume(
         if resume.total_length == meta.total_length && resume.num_pieces == meta.num_pieces() {
             if let Ok(raw_bf) = hex::decode(&resume.bitfield_hex) {
                 let bf = BitField::from_wire(&raw_bf, meta.num_pieces());
-                if all_existing_match_size || resume_bitfield_files_plausible(meta, abs_files, &bf) {
+                if all_existing_match_size || resume_bitfield_files_plausible(meta, abs_files, &bf)
+                {
                     return Ok((bf, resume.uploaded_bytes));
                 }
             }
@@ -1102,13 +1152,8 @@ mod tests {
     #[test]
     fn test_coalesced_batch_and_mmap_readback() {
         let data = vec![0x77u8; 40_000];
-        let torrent_raw = TorrentMeta::build_torrent_bytes(
-            "coalesce_demo.bin",
-            16384,
-            &[(&[], &data)],
-            &[],
-            &[],
-        );
+        let torrent_raw =
+            TorrentMeta::build_torrent_bytes("coalesce_demo.bin", 16384, &[(&[], &data)], &[], &[]);
         let meta = Arc::new(TorrentMeta::from_torrent_bytes(&torrent_raw).unwrap());
         let tmp_dir = env::temp_dir().join(format!(
             "tt_coalesce_test_{}",

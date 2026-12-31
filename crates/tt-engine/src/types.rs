@@ -26,6 +26,9 @@ pub enum EngineError {
     InvalidRequest(String),
 }
 
+fn reserve_default() -> u64 {
+    2048
+}
 fn default_true() -> bool {
     true
 }
@@ -60,6 +63,18 @@ pub struct EngineConfig {
     pub enable_webseeds: bool,
     pub tcp_only_priority: bool,
     pub preallocate_files: bool,
+    #[serde(default)]
+    pub watch_folder: String,
+    #[serde(default)]
+    pub watch_archive: bool,
+    #[serde(default)]
+    pub gaming_mode: bool,
+    #[serde(default = "reserve_default")]
+    pub reserve_mib: u64,
+    #[serde(default)]
+    pub sort_extension: String,
+    #[serde(default)]
+    pub sort_destination: String,
     #[serde(default = "default_true")]
     pub enable_upnp: bool,
     #[serde(default = "default_true")]
@@ -109,7 +124,7 @@ impl Default for EngineConfig {
         let default_dir = default_downloads_dir();
         Self {
             download_dir: default_dir.to_string_lossy().into_owned(),
-            listen_port: 51413,
+            listen_port: if cfg!(test) { 0 } else { 51413 },
             max_peers_per_torrent: 800,
             max_download_kbps: 0,
             max_upload_kbps: 0,
@@ -118,6 +133,12 @@ impl Default for EngineConfig {
             enable_webseeds: true,
             tcp_only_priority: true,
             preallocate_files: true,
+            watch_folder: String::new(),
+            watch_archive: false,
+            gaming_mode: false,
+            reserve_mib: reserve_default(),
+            sort_extension: String::new(),
+            sort_destination: String::new(),
             enable_upnp: true,
             enable_mse: true,
             enable_utp: true,
@@ -145,7 +166,9 @@ impl Default for EngineConfig {
 
 pub fn default_downloads_dir() -> PathBuf {
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        let candidate = PathBuf::from(profile).join("Downloads").join("TurboTorrent");
+        let candidate = PathBuf::from(profile)
+            .join("Downloads")
+            .join("TurboTorrent");
         return candidate;
     }
     if let Ok(home) = std::env::var("HOME") {
