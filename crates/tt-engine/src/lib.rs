@@ -152,7 +152,7 @@ fn build_http_client(
         ));
     }
     let mut builder = reqwest::Client::builder()
-        .user_agent("TurboTorrent/1.0.0")
+        .user_agent(concat!("TurboTorrent/", env!("CARGO_PKG_VERSION")))
         .timeout(timeout_dur);
     if loopback && (killswitch || bind_ip.is_some()) {
         builder = builder
@@ -192,14 +192,35 @@ async fn bind_tcp_listener(
     }
 }
 
+pub fn default_config_dir() -> PathBuf {
+    default_downloads_dir()
+        .parent()
+        .map(|p| p.join(".turbotorrent"))
+        .unwrap_or_else(|| std::env::temp_dir().join(".turbotorrent"))
+}
+
+/// Acquires an exclusive non-blocking instance lock in `cfg_dir`.
+/// Returns `Ok(None)` if another TurboTorrent instance already holds the lock.
+pub fn acquire_instance_lock(cfg_dir: &std::path::Path) -> Result<Option<std::fs::File>, std::io::Error> {
+    use fs2::FileExt;
+    std::fs::create_dir_all(cfg_dir)?;
+    let lock_path = cfg_dir.join(".turbotorrent.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl TorrentEngine {
     pub async fn start(config_dir: Option<PathBuf>) -> Result<Self, EngineError> {
-        let cfg_dir = config_dir.unwrap_or_else(|| {
-            default_downloads_dir()
-                .parent()
-                .map(|p| p.join(".turbotorrent"))
-                .unwrap_or_else(|| std::env::temp_dir().join(".turbotorrent"))
-        });
+        let cfg_dir = config_dir.unwrap_or_else(default_config_dir);
         let torrents_dir = cfg_dir.join("torrents");
         let _ = std::fs::create_dir_all(&torrents_dir);
         let config_path = cfg_dir.join("config.json");

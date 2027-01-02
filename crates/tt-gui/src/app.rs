@@ -194,13 +194,45 @@ pub struct TurboApp {
     splash_done: bool,
     chrome_applied: bool,
     closing: bool,
+    live_ui: bool,
+    last_ui: Option<UiState>,
     config_dir_arg: Option<PathBuf>,
     last_log_poll: Instant,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct UiState {
+    pub width: f32,
+    pub height: f32,
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub show_chart: bool,
+}
+
+pub fn load_ui_state(cfg_dir: &std::path::Path) -> Option<UiState> {
+    let raw = std::fs::read(cfg_dir.join("ui_state.json")).ok()?;
+    let st: UiState = serde_json::from_slice(&raw).ok()?;
+    if st.width < 960.0 || st.height < 640.0 || st.width > 10000.0 || st.height > 10000.0 {
+        return None;
+    }
+    Some(st)
+}
+
+pub fn save_ui_state(cfg_dir: &std::path::Path, st: &UiState) {
+    if st.width < 960.0 || st.height < 640.0 {
+        return;
+    }
+    if std::fs::create_dir_all(cfg_dir).is_ok() {
+        if let Ok(json) = serde_json::to_vec(st) {
+            let _ = std::fs::write(cfg_dir.join("ui_state.json"), json);
+        }
+    }
 }
 
 impl TurboApp {
     pub fn new_live(ctx: &Context, config_dir: Option<PathBuf>, open_inputs: Vec<String>) -> Self {
         let mut app = Self::new_headless(ctx);
+        app.live_ui = true;
         app.config_dir_arg = config_dir.clone();
         app.queue_inputs(open_inputs);
         app.splash_start = None;
@@ -311,6 +343,8 @@ impl TurboApp {
             splash_done: true,
             chrome_applied: false,
             closing: false,
+            live_ui: false,
+            last_ui: None,
             config_dir_arg: None,
             last_log_poll: Instant::now(),
         }
@@ -1108,5 +1142,35 @@ impl TurboApp {
 impl eframe::App for TurboApp {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.frame(ctx);
+        if self.live_ui {
+            let (inner, outer, maxd) = ctx.input(|i| {
+                let vp = i.viewport();
+                (vp.inner_rect, vp.outer_rect, vp.maximized.unwrap_or(false))
+            });
+            if !maxd {
+                if let Some(r) = inner {
+                    if r.width() >= 960.0 && r.height() >= 640.0 {
+                        self.last_ui = Some(UiState {
+                            width: r.width(),
+                            height: r.height(),
+                            x: outer.map(|o| o.left()),
+                            y: outer.map(|o| o.top()),
+                            show_chart: self.show_chart,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.live_ui {
+            let dir = self
+                .config_dir_arg
+                .clone()
+                .unwrap_or_else(tt_engine::default_config_dir);
+            if let Some(ref st) = self.last_ui {
+                save_ui_state(&dir, st);
+            }
+        }
     }
 }

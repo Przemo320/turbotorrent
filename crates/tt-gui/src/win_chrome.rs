@@ -166,6 +166,9 @@ pub fn cleanup_old_exe() {
             let s = name.to_string_lossy();
             let _ = std::fs::remove_file(dir.join(format!("{s}.old")));
             let _ = std::fs::remove_file(dir.join(format!("{s}.new")));
+            for companion in ["tt-daemon.exe.old", "tt-daemon.exe.new"] {
+                let _ = std::fs::remove_file(dir.join(companion));
+            }
         }
     }
 }
@@ -188,7 +191,53 @@ pub fn extract_portable_update(
         return Err("Paczka aktualizacji nie zawiera pliku turbotorrent.exe.".into());
     }
     tt_engine::verify_pe_magic(&staged)?;
-    Ok(staged)
+    Ok(extract_dir.to_path_buf())
+}
+
+pub fn atomic_replace_bundle(
+    target_exe: &std::path::Path,
+    extract_dir: &std::path::Path,
+) -> Result<(), String> {
+    let staged_exe = extract_dir.join("turbotorrent.exe");
+    atomic_replace_exe(target_exe, &staged_exe)?;
+    if let Some(dir) = target_exe.parent() {
+        let daemon_src = extract_dir.join("tt-daemon.exe");
+        if daemon_src.is_file() && tt_engine::verify_pe_magic(&daemon_src).is_ok() {
+            let daemon_dst = dir.join("tt-daemon.exe");
+            if daemon_dst.is_file() {
+                let _ = atomic_replace_exe(&daemon_dst, &daemon_src);
+            } else {
+                let _ = std::fs::copy(&daemon_src, &daemon_dst);
+            }
+        }
+        for doc in ["TurboTorrent-WebUI.cmd", "README-2.0.md"] {
+            let src = extract_dir.join(doc);
+            if src.is_file() {
+                let _ = std::fs::copy(&src, dir.join(doc));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn show_already_running_warning() {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        }
+        let text: Vec<u16> =
+            "TurboTorrent jest już uruchomiony dla tego katalogu konfiguracji.\0"
+                .encode_utf16()
+                .collect();
+        let cap: Vec<u16> = "TurboTorrent\0".encode_utf16().collect();
+        unsafe {
+            MessageBoxW(0, text.as_ptr(), cap.as_ptr(), 0x40); // MB_ICONINFORMATION | MB_OK
+        }
+    }
+    #[cfg(not(windows))]
+    eprintln!("TurboTorrent jest już uruchomiony dla tego katalogu konfiguracji.");
 }
 
 pub fn atomic_replace_exe(
@@ -257,6 +306,7 @@ pub fn update_uninstall_display_version(version: &str) {
 
 pub fn spawn_exe(exe_path: &std::path::Path) -> Result<(), String> {
     std::process::Command::new(exe_path)
+        .arg("--after-update")
         .spawn()
         .map_err(|e| format!("Nie udało się ponownie uruchomić TurboTorrent ({e})."))?;
     Ok(())
@@ -290,5 +340,44 @@ mod tests {
         );
         assert!(!dir.join("turbotorrent.exe.new").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_replace_bundle_syncs_daemon_and_docs() {
+        let unique = format!(
+            "tt_bundle_swap_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let app_dir = root.join("app");
+        let ext_dir = root.join("extracted");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let target = app_dir.join("turbotorrent.exe");
+        std::fs::write(&target, b"MZOLD_GUI").unwrap();
+        std::fs::write(app_dir.join("tt-daemon.exe"), b"MZOLD_DAEMON").unwrap();
+        std::fs::write(ext_dir.join("turbotorrent.exe"), b"MZNEW_GUI").unwrap();
+        std::fs::write(ext_dir.join("tt-daemon.exe"), b"MZNEW_DAEMON").unwrap();
+        std::fs::write(ext_dir.join("TurboTorrent-WebUI.cmd"), b"@echo ok").unwrap();
+        std::fs::write(ext_dir.join("README-2.0.md"), b"# 2.0.1").unwrap();
+        atomic_replace_bundle(&target, &ext_dir).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"MZNEW_GUI");
+        assert_eq!(
+            std::fs::read(app_dir.join("tt-daemon.exe")).unwrap(),
+            b"MZNEW_DAEMON"
+        );
+        assert_eq!(
+            std::fs::read(app_dir.join("TurboTorrent-WebUI.cmd")).unwrap(),
+            b"@echo ok"
+        );
+        assert_eq!(
+            std::fs::read(app_dir.join("README-2.0.md")).unwrap(),
+            b"# 2.0.1"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

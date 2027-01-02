@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-if-addrs = "0.13"
 fs2 = "0.4"
 tempfile = "3"
 tt-bencode = { path = "../tt-bencode" }
@@ -24,6 +23,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+if-addrs = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

@@ -542,7 +542,7 @@ impl EngineBridge {
                                                 let current = std::env::current_exe().map_err(|e| {
                                                     format!("Nie można ustalić ścieżki programu: {e}")
                                                 })?;
-                                                crate::win_chrome::atomic_replace_exe(&current, &staged)?;
+                                                crate::win_chrome::atomic_replace_bundle(&current, &staged)?;
                                                 crate::win_chrome::update_uninstall_display_version(&ver);
                                                 Ok::<PathBuf, String>(current)
                                             })

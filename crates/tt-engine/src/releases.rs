@@ -178,39 +178,66 @@ impl TorrentEngine {
     ) -> Result<(), EngineError> {
         verify_pe_magic(portable_exe).map_err(EngineError::InvalidRequest)?;
 
-        let (Some(sha_url), Some(name)) = (info.sha256_url.as_deref(), info.asset_name.as_deref())
-        else {
-            return Ok(());
-        };
+        let sha_url = info.sha256_url.as_deref().ok_or_else(|| {
+            EngineError::InvalidRequest(
+                "To wydanie nie zawiera pliku SHA256SUMS.txt — przerwano aktualizację ze względów bezpieczeństwa."
+                    .into(),
+            )
+        })?;
+        let name = info.asset_name.as_deref().ok_or_else(|| {
+            EngineError::InvalidRequest("Brak nazwy pliku aktualizacji.".into())
+        })?;
         if !is_allowed_update_download_url(sha_url) {
-            return Ok(());
+            return Err(EngineError::InvalidRequest(
+                "Niedozwolony adres pliku SHA256SUMS.txt.".into(),
+            ));
         }
 
         let cfg = self.inner.config.read().await.clone();
         let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
         let client = build_http_client(sha_url, bound_ip, ks, Duration::from_secs(15))?;
-        let text = match client
+        let text = client
             .get(sha_url)
-            .header("User-Agent", format!("TurboTorrent/{}", info.current_version))
+            .header(
+                "User-Agent",
+                format!("TurboTorrent/{}", info.current_version),
+            )
             .send()
             .await
-        {
-            Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
-            _ => return Ok(()),
-        };
+            .map_err(|_| {
+                EngineError::InvalidRequest(
+                    "Nie udało się pobrać pliku SHA256SUMS.txt — przerwano aktualizację.".into(),
+                )
+            })?
+            .error_for_status()
+            .map_err(|_| {
+                EngineError::InvalidRequest(
+                    "Nie udało się pobrać pliku SHA256SUMS.txt — przerwano aktualizację.".into(),
+                )
+            })?
+            .text()
+            .await
+            .map_err(|_| {
+                EngineError::InvalidRequest(
+                    "Nie udało się odczytać pliku SHA256SUMS.txt — przerwano aktualizację.".into(),
+                )
+            })?;
 
-        if let Some(expected) = parse_sha256_sum(&text, name) {
-            let path = portable_exe.to_path_buf();
-            let actual = tokio::task::spawn_blocking(move || compute_file_sha256(&path))
-                .await
-                .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
-                .map_err(EngineError::InvalidRequest)?;
-            if actual != expected {
-                return Err(EngineError::InvalidRequest(
-                    "Suma kontrolna SHA-256 pobranego pliku nie zgadza się — przerwano aktualizację."
-                        .into(),
-                ));
-            }
+        let expected = parse_sha256_sum(&text, name).ok_or_else(|| {
+            EngineError::InvalidRequest(format!(
+                "Plik SHA256SUMS.txt nie zawiera sumy dla {name} — przerwano aktualizację."
+            ))
+        })?;
+        let path = portable_exe.to_path_buf();
+        let actual = tokio::task::spawn_blocking(move || compute_file_sha256(&path))
+            .await
+            .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
+            .map_err(EngineError::InvalidRequest)?;
+        if actual != expected {
+            return Err(EngineError::InvalidRequest(
+                "Suma kontrolna SHA-256 pobranego pliku nie zgadza się — przerwano aktualizację."
+                    .into(),
+            ));
         }
         Ok(())
     }
