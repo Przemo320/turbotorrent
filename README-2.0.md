@@ -31,7 +31,7 @@ Tryb samodzielny bez aplikacji desktopowej
 .\tt-daemon.exe --port 17891 --config-dir .\dane-daemona
 ```
 
-Jeśli nie podano tokenu i nie ma go w konfiguracji, demon wypisze TOKEN i READY_PORT. Na Linuxie w katalogu turbotorrent-github wykonaj cargo build --locked --release -p tt-daemon i uruchom target/release/tt-daemon z tymi samymi argumentami. Wymagany jest sąsiedni pp-core.
+Jeśli nie podano tokenu i nie ma go w konfiguracji, demon wypisze TOKEN i READY_PORT. Na Linuxie w katalogu turbotorrent-github wykonaj cargo build --locked --release -p tt-daemon i uruchom target/release/tt-daemon z tymi samymi argumentami.
 
 Panel i GET /api/health są publiczne na adresie lokalnym. Dane transferów, polecenia REST, WebSocket /api/ws i GET /stream/{id}/{indeks} wymagają nagłówka Authorization z wartością Bearer i tokenem. Nie umieszczaj tokenu w URL. Odczyt listy w PowerShell
 
@@ -40,4 +40,4 @@ $h = @{Authorization = "Bearer $env:TT_AUTH_TOKEN"}
 Invoke-RestMethod http://127.0.0.1:17891/api/torrents -Headers $h
 ```
 
-Do budowy aplikacji uruchom build_all.ps1. Informacje o podpisach aktualizacji zawiera README wspólnego pp-core.
+Do budowy aplikacji uruchom build_all.ps1.

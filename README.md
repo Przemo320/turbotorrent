@@ -1,4 +1,4 @@
-> **Wersja 2.0.0** • [Nowe funkcje i uruchomienie](README-2.0.md). Do kompilacji wymagany jest sąsiedni folder pp-core.
+> **Wersja 2.0.0** • [Nowe funkcje i uruchomienie](README-2.0.md).
 
 # TurboTorrent
 

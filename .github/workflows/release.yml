@@ -13,26 +13,10 @@ jobs:
   build:
     name: Build Windows x64 Release (Pure Rust)
     runs-on: windows-latest
-    env:
-      PP_UPDATE_PUBLIC_KEY: ${{ vars.PP_UPDATE_PUBLIC_KEY }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Checkout pinned PP Core
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ vars.PP_CORE_REPOSITORY }}
-          ref: ${{ vars.PP_CORE_REF }}
-          token: ${{ secrets.PP_CORE_TOKEN }}
-          path: .pp-core-dependency
-          persist-credentials: false
-      - name: Place shared crates alongside app
-        shell: pwsh
-        run: |
-          Move-Item .pp-core-dependency ..\pp-core
-          cargo test --locked --manifest-path ..\pp-core\Cargo.toml
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -88,18 +72,6 @@ jobs:
             ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } |
             Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
 
-      - name: Sign release manifest
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          PRIVATE_KEY: ${{ secrets.PP_SIGNING_KEY_PEM }}
-        run: |
-          $key = Join-Path $env:RUNNER_TEMP 'release.pem'
-          try {
-            [IO.File]::WriteAllText($key, $env:PRIVATE_KEY)
-            & ..\pp-core\sign-manifest.ps1 -Key $key -Dir dist
-          } finally { Remove-Item -LiteralPath $key -ErrorAction SilentlyContinue }
-
       - name: Upload unsigned artifacts (required for SignPath Foundation)
         id: upload-unsigned
         uses: actions/upload-artifact@v4
@@ -109,7 +81,6 @@ jobs:
             dist/TurboTorrent-Setup-*.exe
             dist/TurboTorrent-Portable-*.exe
             dist/SHA256SUMS.txt
-            dist/SHA256SUMS.txt.sig
           retention-days: 14
 
       # ------------------------------------------------------------------
@@ -140,5 +111,4 @@ jobs:
             dist/TurboTorrent-Setup-*.exe
             dist/TurboTorrent-Portable-*.exe
             dist/SHA256SUMS.txt
-            dist/SHA256SUMS.txt.sig
           generate_release_notes: true

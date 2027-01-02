@@ -1,7 +1,90 @@
-pub use pp_win_chrome::{apply_window_style, open_folder};
+#[cfg(windows)]
+mod imp {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindow(hwnd: isize, cmd: u32) -> isize;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attr: u32,
+            val: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    fn apply_dwm(hwnd: isize) {
+        unsafe {
+            let dark: u32 = 1; // DWMWA_USE_IMMERSIVE_DARK_MODE
+            let _ = DwmSetWindowAttribute(hwnd, 20, &dark as *const u32 as *const c_void, 4);
+            let round: u32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(hwnd, 33, &round as *const u32 as *const c_void, 4);
+            let black: u32 = 0x0000_0000; // RGB(0, 0, 0)
+            let _ = DwmSetWindowAttribute(hwnd, 34, &black as *const u32 as *const c_void, 4);
+            let _ = DwmSetWindowAttribute(hwnd, 35, &black as *const u32 as *const c_void, 4);
+        }
+    }
+
+    pub fn apply_window_style() -> bool {
+        unsafe {
+            let pid = GetCurrentProcessId();
+            extern "system" fn check_proc(hwnd: isize, lparam: isize) -> i32 {
+                unsafe {
+                    let (target_pid, found_ptr) = &mut *(lparam as *mut (u32, bool));
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(hwnd, &mut pid);
+                    if pid == *target_pid && IsWindowVisible(hwnd) != 0 && GetWindow(hwnd, 4) == 0 {
+                        *found_ptr = true;
+                        apply_dwm(hwnd);
+                    }
+                    1
+                }
+            }
+            let mut ctx = (pid, false);
+            EnumWindows(check_proc, &mut ctx as *mut (u32, bool) as isize);
+            ctx.1
+        }
+    }
+
+    pub fn open_folder(path: &str) {
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    pub fn apply_window_style() -> bool {
+        true
+    }
+    pub fn open_folder(path: &str) {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn apply_window_style() -> bool {
+    imp::apply_window_style()
+}
+
+pub fn open_folder(path: &str) {
+    imp::open_folder(path);
+}
+
 pub fn open_url(url: &str) {
     if url.starts_with("https://") || url.starts_with("http://") {
-        open_folder(url);
+        imp::open_folder(url);
     }
 }
 
@@ -65,8 +148,7 @@ pub fn set_autostart_enabled(enabled: bool) {
 #[cfg(not(windows))]
 pub fn set_autostart_enabled(_enabled: bool) {}
 
-const UNINSTALL_REG_KEY: &str =
-    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TurboTorrent";
+const UNINSTALL_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TurboTorrent";
 
 fn hide_win(cmd: &mut std::process::Command) {
     #[cfg(windows)]
@@ -82,7 +164,7 @@ pub fn cleanup_old_exe() {
     if let Ok(exe) = std::env::current_exe() {
         if let (Some(dir), Some(name)) = (exe.parent(), exe.file_name()) {
             let s = name.to_string_lossy();
-
+            let _ = std::fs::remove_file(dir.join(format!("{s}.old")));
             let _ = std::fs::remove_file(dir.join(format!("{s}.new")));
         }
     }
@@ -109,7 +191,42 @@ pub fn extract_portable_update(
     Ok(staged)
 }
 
-pub use pp_updater::replace_exe_atomic as atomic_replace_exe;
+pub fn atomic_replace_exe(
+    target_exe: &std::path::Path,
+    staged_exe: &std::path::Path,
+) -> Result<(), String> {
+    let dir = target_exe
+        .parent()
+        .ok_or_else(|| "Nieprawidłowa ścieżka katalogu aplikacji.".to_string())?;
+    let fname = target_exe
+        .file_name()
+        .ok_or_else(|| "Nieprawidłowa nazwa pliku wykonywalnego.".to_string())?
+        .to_string_lossy();
+    let new_exe = dir.join(format!("{fname}.new"));
+    let old_exe = dir.join(format!("{fname}.old"));
+
+    let _ = std::fs::remove_file(&new_exe);
+    let _ = std::fs::remove_file(&old_exe);
+
+    std::fs::copy(staged_exe, &new_exe).map_err(|e| {
+        format!("Nie można zapisać nowej wersji w folderze aplikacji (brak uprawnień?): {e}")
+    })?;
+
+    if let Err(e) = std::fs::rename(target_exe, &old_exe) {
+        let _ = std::fs::remove_file(&new_exe);
+        return Err(format!("Nie można podmienić działającego pliku aplikacji: {e}"));
+    }
+
+    if let Err(e) = std::fs::rename(&new_exe, target_exe) {
+        let _ = std::fs::rename(&old_exe, target_exe);
+        let _ = std::fs::remove_file(&new_exe);
+        return Err(format!(
+            "Błąd finalnej podmiany pliku (przywrócono poprzednią wersję): {e}"
+        ));
+    }
+    Ok(())
+}
+
 pub fn update_uninstall_display_version(version: &str) {
     #[cfg(windows)]
     {
@@ -139,7 +256,10 @@ pub fn update_uninstall_display_version(version: &str) {
 }
 
 pub fn spawn_exe(exe_path: &std::path::Path) -> Result<(), String> {
-    pp_updater::launch(exe_path)
+    std::process::Command::new(exe_path)
+        .spawn()
+        .map_err(|e| format!("Nie udało się ponownie uruchomić TurboTorrent ({e})."))?;
+    Ok(())
 }
 
 #[cfg(test)]

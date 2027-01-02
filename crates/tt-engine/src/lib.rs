@@ -2393,7 +2393,6 @@ pub fn parse_sha256_sum(sums_text: &str, file_name: &str) -> Option<String> {
     None
 }
 
-#[cfg(test)]
 fn parse_certutil_sha256(stdout: &str) -> Option<String> {
     for line in stdout.lines() {
         let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
@@ -2402,6 +2401,41 @@ fn parse_certutil_sha256(stdout: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn compute_file_sha256(path: &std::path::Path) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("certutil.exe")
+            .arg("-hashfile")
+            .arg(path)
+            .arg("SHA256")
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("Nie udało się uruchomić weryfikacji SHA-256 ({e})."))?;
+        if !out.status.success() {
+            return Err("Weryfikacja SHA-256 zakończyła się błędem.".into());
+        }
+        parse_certutil_sha256(&String::from_utf8_lossy(&out.stdout))
+            .ok_or_else(|| "Nie udało się odczytać sumy SHA-256 pobranego pliku.".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let out = std::process::Command::new("sha256sum")
+            .arg(path)
+            .output()
+            .map_err(|e| format!("Nie udało się uruchomić sha256sum ({e})."))?;
+        if !out.status.success() {
+            return Err("Weryfikacja SHA-256 zakończyła się błędem.".into());
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|h| h.to_ascii_lowercase())
+            .ok_or_else(|| "Nie udało się odczytać sumy SHA-256 pobranego pliku.".into())
+    }
 }
 
 #[cfg(test)]

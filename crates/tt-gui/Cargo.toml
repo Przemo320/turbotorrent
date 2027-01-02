@@ -10,8 +10,6 @@ name = "turbotorrent"
 path = "src/main.rs"
 
 [dependencies]
-pp-updater={path="../../../pp-core/pp-updater"}
-pp-win-chrome={path="../../../pp-core/pp-win-chrome"}
 tt-daemon = {path="../tt-daemon"}
 tt-engine = { path = "../tt-engine" }
 tt-proto = { path = "../tt-proto" }

@@ -16,7 +16,6 @@ impl TorrentEngine {
             })
             .unwrap_or("https://api.github.com/repos/Przemo320/turbotorrent/releases/latest")
             .to_string();
-        let url = pp_updater::feed(&url);
         let current_version = req
             .current_version
             .filter(|s| !s.trim().is_empty())
@@ -46,7 +45,6 @@ impl TorrentEngine {
             serde_json::from_str(&raw).map_err(|e| EngineError::InvalidRequest(e.to_string()))?
         };
 
-        let json_val = pp_updater::select(json_val).map_err(EngineError::InvalidRequest)?;
         let latest_version = json_val
             .get("version")
             .or_else(|| json_val.get("tag_name"))
@@ -120,8 +118,6 @@ impl TorrentEngine {
         let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
         let client = build_http_client(url, bound_ip, ks, Duration::from_secs(300))?;
 
-        pp_updater::check_name(name, "TurboTorrent", &info.latest_version)
-            .map_err(EngineError::InvalidRequest)?;
         let tmp_dir = tempfile::tempdir()?.keep();
         let dest = tmp_dir.join(name);
 
@@ -182,33 +178,40 @@ impl TorrentEngine {
     ) -> Result<(), EngineError> {
         verify_pe_magic(portable_exe).map_err(EngineError::InvalidRequest)?;
 
-        let sha = info
-            .sha256_url
-            .as_deref()
-            .filter(|s| is_allowed_update_download_url(s))
-            .ok_or_else(|| EngineError::InvalidRequest("Brak zaufanego SHA256SUMS.txt".into()))?;
-        let name = info
-            .asset_name
-            .as_deref()
-            .ok_or_else(|| EngineError::InvalidRequest("Brak nazwy paczki".into()))?;
-        let cfg = self.get_config().await;
-        let (ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
-        let client = build_http_client(sha, ip, ks, Duration::from_secs(20))?;
-        let get = |url: String| async {
-            client
-                .get(url)
-                .header("User-Agent", "TurboTorrent")
-                .send()
-                .await
-                .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
-                .error_for_status()
-                .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
-                .bytes()
-                .await
-                .map_err(|e| EngineError::InvalidRequest(e.to_string()))
+        let (Some(sha_url), Some(name)) = (info.sha256_url.as_deref(), info.asset_name.as_deref())
+        else {
+            return Ok(());
         };
-        let sums = get(sha.to_owned()).await?;
-        let sig = get(format!("{sha}.sig")).await?;
-        pp_updater::verify(portable_exe, name, &sums, &sig).map_err(EngineError::InvalidRequest)
+        if !is_allowed_update_download_url(sha_url) {
+            return Ok(());
+        }
+
+        let cfg = self.inner.config.read().await.clone();
+        let (bound_ip, ks) = evaluate_interface_binding(&cfg.bind_interface);
+        let client = build_http_client(sha_url, bound_ip, ks, Duration::from_secs(15))?;
+        let text = match client
+            .get(sha_url)
+            .header("User-Agent", format!("TurboTorrent/{}", info.current_version))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
+            _ => return Ok(()),
+        };
+
+        if let Some(expected) = parse_sha256_sum(&text, name) {
+            let path = portable_exe.to_path_buf();
+            let actual = tokio::task::spawn_blocking(move || compute_file_sha256(&path))
+                .await
+                .map_err(|e| EngineError::InvalidRequest(e.to_string()))?
+                .map_err(EngineError::InvalidRequest)?;
+            if actual != expected {
+                return Err(EngineError::InvalidRequest(
+                    "Suma kontrolna SHA-256 pobranego pliku nie zgadza się — przerwano aktualizację."
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
